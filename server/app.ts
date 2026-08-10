@@ -577,13 +577,31 @@ app.use((error: unknown, request: express.Request, response: express.Response, n
   const status = error && typeof error === 'object' && 'status' in error
     ? Number(error.status)
     : 0
-  if (request.path.startsWith('/api/') && status === 413) {
+  if (!request.path.startsWith('/api/')) {
+    next(error)
+    return
+  }
+  if (status === 413) {
     response.status(413).json({
       error: 'The microphone recording is too large. Keep the message brief, then try again.',
     })
     return
   }
-  next(error)
+  if (response.headersSent) {
+    next(error)
+    return
+  }
+
+  const message = error instanceof Error ? error.message : 'Unexpected API error.'
+  console.error('Mafia API request failed', {
+    method: request.method,
+    path: request.originalUrl,
+    status: status >= 400 && status < 600 ? status : 500,
+    message,
+  })
+  response.status(status >= 400 && status < 600 ? status : 500).json({
+    error: 'The game server could not complete that request.',
+  })
 })
 
 export default app

@@ -7,9 +7,9 @@
     "node": ">=20.19.0"
   },
   "scripts": {
-    "dev": "concurrently -k -n web,api -c cyan,magenta \"vite --host 127.0.0.1\" \"tsx watch server/index.ts\"",
+    "dev": "concurrently -k -n web,api -c cyan,magenta \"vite --host 127.0.0.1\" \"tsx watch server/local.ts\"",
     "build": "tsc --noEmit && vite build",
-    "start": "tsx server/index.ts",
+    "start": "tsx server/local.ts",
     "setup:agent": "node scripts/configure-elevenlabs-agent.mjs",
     "check:agent": "node scripts/configure-elevenlabs-agent.mjs --check",
     "test": "vitest run",

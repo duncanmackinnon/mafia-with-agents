@@ -149,7 +149,7 @@ ElevenLabs Agent conversations are one-shot and text-only. Every seat uses the s
 
 ## Deploy on Vercel
 
-This repository deploys as a Vite static site plus one Node.js Vercel Function. The frontend stays on the same origin as the API, so the browser continues to call `/api/*` without a production URL or CORS setting. The local listener in `server/index.ts` is not used by Vercel; `api/[...path].ts` exports the same Express app for all API routes.
+This repository deploys as a Vite static site plus one Node.js Vercel Function. The frontend stays on the same origin as the API, so the browser continues to call `/api/*` without a production URL or CORS setting. The local listener in `server/local.ts` is not used by Vercel; `api/[...path].ts` exports the same Express app for all API routes.
 
 1. Push the repository to GitHub, then import it as a Vercel project.
 2. Vercel reads `vercel.json` and runs `npm run build`, publishing `dist/` and the `/api/*` function.
@@ -184,7 +184,7 @@ This version is a local, single-player experience. The role state lives in the l
 - `src/services/elevenlabs.ts` — live Agent, transcription, voice-assignment, and TTS adapters
 - `src/hooks/useSpeechInput.ts` — permission-aware Web Speech and recorded-audio input
 - `server/app.ts` — reusable Express API: Agent template, LLM catalog/routing boundary, Agent WebSocket, Scribe, and TTS proxies
-- `server/index.ts` — local-only API listener and static `dist/` preview server
+- `server/local.ts` — local-only API listener and static `dist/` preview server
 - `api/[...path].ts` — Vercel function entry point for every `/api/*` request
 - `vercel.json` — Vite build, function-duration, and security-header configuration
 - `src/domain/agentRouting.test.ts` — deterministic model diversity and temperature checks
