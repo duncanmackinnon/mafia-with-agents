@@ -1,0 +1,3 @@
+# Mafia — Voice-Agent Game
+
+Mafia is a responsive, voice-first Mafia game that seats one human against five AI characters. A deterministic rules engine governs hidden roles, legal night actions, Sheriff and Doctor outcomes, voting, eliminations, and victory, while each opponent is assembled at runtime from seeded personality and negotiation traits. In agentic mode, one shared ElevenLabs Agent template receives isolated role-scoped prompts, automatic provider-diverse LLM routing, and a distinct character voice for each seat. Spoken onboarding guides the player from the rules to their private role and first decisions; microphone or typed input supports discussion, and reproducible seeds make the deterministic demo and agent assignments easier to test.

@@ -1,0 +1,589 @@
+import 'dotenv/config'
+import express from 'express'
+import WebSocket from 'ws'
+import { z } from 'zod'
+import { modelForStableAgentSeat } from '../src/domain/agentRouting'
+import {
+  createAgentResponseState,
+  inspectElevenLabsAgentReadiness,
+  normalizeAgentAnswer,
+  reduceAgentResponseEvent,
+  type AgentReadinessReport,
+} from './elevenlabsAgentProtocol'
+import {
+  filterReservedGuideVoice,
+  guideSpeechBody,
+  guideSpeechRequest,
+  resolveGuideVoiceId,
+} from './guideSpeech'
+
+export const app = express()
+const elevenLabsBaseUrl = (process.env.ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io').replace(/\/$/, '')
+const elevenLabsApiKey = process.env.ELEVENLABS_API_KEY?.trim()
+const elevenLabsAgentId = process.env.ELEVENLABS_AGENT_ID?.trim()
+const elevenLabsGuideVoiceId = resolveGuideVoiceId(process.env.ELEVENLABS_GUIDE_VOICE_ID)
+const configuredAgentLlmModels = [...new Set(
+  (process.env.ELEVENLABS_LLM_MODELS || '')
+    .split(',')
+    .map((model) => model.trim())
+    .filter((model) => model.length > 0 && model.length <= 128),
+)].slice(0, 64)
+
+app.disable('x-powered-by')
+app.use(express.json({ limit: '64kb' }))
+
+function requireElevenLabs(res: express.Response) {
+  if (elevenLabsApiKey) return true
+  res.status(503).json({
+    error: 'ElevenLabs is not configured. Add ELEVENLABS_API_KEY to the server environment or use Demo voices.',
+  })
+  return false
+}
+
+function requireAgenticElevenLabs(res: express.Response) {
+  if (!requireElevenLabs(res)) return false
+  if (elevenLabsAgentId) return true
+  res.status(503).json({
+    error: 'The shared ElevenLabs Agent is not configured. Add ELEVENLABS_AGENT_ID to the server environment.',
+  })
+  return false
+}
+
+interface CachedAgentReadiness {
+  checkedAt: number
+  report: AgentReadinessReport
+}
+
+let agentReadinessCache: CachedAgentReadiness | undefined
+
+async function getSharedAgentReadiness(force = false): Promise<AgentReadinessReport> {
+  if (!elevenLabsApiKey || !elevenLabsAgentId) {
+    return {
+      ready: false,
+      issues: [],
+      capabilities: {
+        systemPromptOverride: false,
+        llmOverride: false,
+        textOnlyByDefault: false,
+        textOnlyOverride: false,
+        textOnlyAchievable: false,
+        languageOverride: false,
+        customLlmExtraBody: false,
+        responseEvents: [],
+      },
+    }
+  }
+
+  if (!force && agentReadinessCache && Date.now() - agentReadinessCache.checkedAt < 30_000) {
+    return agentReadinessCache.report
+  }
+
+  try {
+    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsAgentId)}`)
+    if (!result.ok) {
+      throw new Error(`Agent lookup returned HTTP ${result.status}.`)
+    }
+    const report = inspectElevenLabsAgentReadiness(await result.json())
+    agentReadinessCache = { checkedAt: Date.now(), report }
+    return report
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'The Agent lookup failed.'
+    return {
+      ready: false,
+      issues: [{
+        code: 'agent_unreachable',
+        message: `The shared Agent could not be verified. ${message}`,
+      }],
+      capabilities: {
+        systemPromptOverride: false,
+        llmOverride: false,
+        textOnlyByDefault: false,
+        textOnlyOverride: false,
+        textOnlyAchievable: false,
+        languageOverride: false,
+        customLlmExtraBody: false,
+        responseEvents: [],
+      },
+    }
+  }
+}
+
+async function elevenLabsFetch(path: string, init?: RequestInit, timeoutMs = 20_000) {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(`${elevenLabsBaseUrl}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        'xi-api-key': elevenLabsApiKey || '',
+        ...(init?.headers || {}),
+      },
+    })
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+app.get('/api/health', async (_request, response) => {
+  response.setHeader('Cache-Control', 'no-store')
+  const agentCredentialsConfigured = Boolean(elevenLabsApiKey && elevenLabsAgentId)
+  const readiness = agentCredentialsConfigured
+    ? await getSharedAgentReadiness()
+    : undefined
+  response.json({
+    ok: true,
+    provider: elevenLabsApiKey ? 'elevenlabs' : 'demo',
+    elevenLabsConfigured: Boolean(elevenLabsApiKey),
+    agentCredentialsConfigured,
+    agenticConfigured: Boolean(readiness?.ready),
+    agenticIssues: readiness?.issues.map((issue) => issue.message) ?? [],
+  })
+})
+
+const microphoneAudioBody = express.raw({
+  type: ['audio/*', 'application/octet-stream'],
+  // Vercel Functions accept request bodies up to 4.5 MB. Keep this lower so
+  // callers receive a clear JSON error from the app rather than a platform 413.
+  limit: '4mb',
+})
+
+function audioFileExtension(contentType: string) {
+  if (contentType.includes('mp4') || contentType.includes('m4a')) return 'm4a'
+  if (contentType.includes('ogg')) return 'ogg'
+  if (contentType.includes('mpeg') || contentType.includes('mp3')) return 'mp3'
+  if (contentType.includes('wav')) return 'wav'
+  return 'webm'
+}
+
+app.post('/api/elevenlabs/transcribe', microphoneAudioBody, async (request, response) => {
+  if (!requireElevenLabs(response)) return
+  if (!Buffer.isBuffer(request.body)) {
+    response.status(415).json({ error: 'Send the microphone recording as an audio/* or application/octet-stream body.' })
+    return
+  }
+  if (request.body.length === 0) {
+    response.status(400).json({ error: 'The microphone recording was empty.' })
+    return
+  }
+
+  const contentType = String(request.headers['content-type'] || 'application/octet-stream').toLowerCase()
+  const form = new FormData()
+  form.append(
+    'file',
+    new Blob([new Uint8Array(request.body)], { type: contentType }),
+    `microphone.${audioFileExtension(contentType)}`,
+  )
+  form.append('model_id', 'scribe_v2')
+  form.append('tag_audio_events', 'false')
+  form.append('diarize', 'false')
+
+  try {
+    const result = await elevenLabsFetch(
+      '/v1/speech-to-text',
+      { method: 'POST', headers: { accept: 'application/json' }, body: form },
+      60_000,
+    )
+    if (!result.ok) {
+      const detail = await result.text()
+      response.status(result.status || 502).json({
+        error: 'ElevenLabs could not transcribe the recording.',
+        detail: detail.slice(0, 500),
+      })
+      return
+    }
+
+    const body = (await result.json()) as {
+      text?: string
+      language_code?: string
+      language_probability?: number
+    }
+    const text = body.text?.trim()
+    if (!text) {
+      response.status(422).json({ error: 'ElevenLabs did not recognize any speech in the recording.' })
+      return
+    }
+    response.setHeader('Cache-Control', 'no-store')
+    response.json({
+      text,
+      languageCode: body.language_code,
+      languageProbability: body.language_probability,
+    })
+  } catch (error) {
+    response.status(502).json({ error: error instanceof Error ? error.message : 'Transcription failed.' })
+  }
+})
+
+app.get('/api/elevenlabs/voices', async (_request, response) => {
+  if (!requireElevenLabs(response)) return
+  try {
+    const result = await elevenLabsFetch('/v2/voices?page_size=100')
+    const body = await result.text()
+    if (!result.ok) {
+      response.status(result.status).type('application/json').send(body)
+      return
+    }
+
+    try {
+      response.status(result.status).json(
+        filterReservedGuideVoice(JSON.parse(body), elevenLabsGuideVoiceId),
+      )
+    } catch {
+      response.status(502).json({ error: 'ElevenLabs returned an invalid voice catalog.' })
+    }
+  } catch (error) {
+    response.status(502).json({ error: error instanceof Error ? error.message : 'Voice lookup failed.' })
+  }
+})
+
+function modelIdsFromCatalog(value: unknown) {
+  const root = value && typeof value === 'object' ? value as Record<string, unknown> : undefined
+  const entries = Array.isArray(value)
+    ? value
+    : Array.isArray(root?.llms)
+      ? root.llms
+      : []
+
+  return [...new Set(entries.flatMap((entry) => {
+    if (typeof entry === 'string') return entry.trim() ? [entry.trim()] : []
+    if (!entry || typeof entry !== 'object') return []
+    const item = entry as Record<string, unknown>
+    const model = [item.llm, item.model_id, item.id].find((candidate) => typeof candidate === 'string')
+    if (typeof model !== 'string' || !model.trim() || model.trim().length > 128) return []
+
+    const deprecation = item.deprecation_info && typeof item.deprecation_info === 'object'
+      ? item.deprecation_info as Record<string, unknown>
+      : undefined
+    const status = String(deprecation?.status ?? deprecation?.deprecation_status ?? '')
+      .toLowerCase()
+      .replace(/[\s-]+/g, '_')
+    const explicitlyDeprecated = item.is_deprecated === true
+      || deprecation?.is_deprecated === true
+      || (status.includes('deprecated') && !status.includes('not_deprecated'))
+    return explicitlyDeprecated ? [] : [model.trim()]
+  }))].sort((left, right) => left.localeCompare(right))
+}
+
+let agentLlmCatalogCache: string[] | undefined
+
+async function getAgentLlmModels() {
+  if (configuredAgentLlmModels.length) return configuredAgentLlmModels
+  if (agentLlmCatalogCache) return agentLlmCatalogCache
+
+  try {
+    const result = await elevenLabsFetch('/v1/convai/llm/list')
+    if (!result.ok) return agentLlmCatalogCache ?? []
+    const models = modelIdsFromCatalog(await result.json())
+    agentLlmCatalogCache = models
+    return models
+  } catch {
+    return agentLlmCatalogCache ?? []
+  }
+}
+
+app.get('/api/elevenlabs/models', async (_request, response) => {
+  if (!requireElevenLabs(response)) return
+  try {
+    const [speechResult, llms] = await Promise.all([
+      elevenLabsFetch('/v1/models'),
+      getAgentLlmModels(),
+    ])
+    const speech = speechResult.ok ? await speechResult.json() : []
+    response.json({ speech, llms })
+  } catch (error) {
+    response.status(502).json({ error: error instanceof Error ? error.message : 'Model lookup failed.' })
+  }
+})
+
+const speechRequest = z.object({
+  text: z.string().trim().min(1).max(1_200),
+  voiceId: z.string().trim().min(1).max(128),
+  modelId: z.string().trim().min(1).max(128).default('eleven_flash_v2_5'),
+})
+
+app.post('/api/elevenlabs/speech', async (request, response) => {
+  if (!requireElevenLabs(response)) return
+  const parsed = speechRequest.safeParse(request.body)
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid speech request.', details: parsed.error.flatten() })
+    return
+  }
+
+  const { text, voiceId, modelId } = parsed.data
+  try {
+    const result = await elevenLabsFetch(
+      `/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=mp3_44100_128`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'audio/mpeg' },
+        body: JSON.stringify({
+          text,
+          model_id: modelId,
+          voice_settings: { stability: 0.48, similarity_boost: 0.78, style: 0.22, use_speaker_boost: true },
+        }),
+      },
+    )
+
+    if (!result.ok || !result.body) {
+      const detail = await result.text()
+      response.status(result.status || 502).json({ error: 'ElevenLabs speech generation failed.', detail: detail.slice(0, 500) })
+      return
+    }
+
+    response.status(200)
+    response.setHeader('Content-Type', result.headers.get('content-type') || 'audio/mpeg')
+    response.setHeader('Cache-Control', 'no-store')
+    const reader = result.body.getReader()
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      response.write(Buffer.from(value))
+    }
+    response.end()
+  } catch (error) {
+    response.status(502).json({ error: error instanceof Error ? error.message : 'Speech generation failed.' })
+  }
+})
+
+app.post('/api/elevenlabs/guide-speech', async (request, response) => {
+  if (!requireElevenLabs(response)) return
+  const parsed = guideSpeechRequest.safeParse(request.body)
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid guide speech request.', details: parsed.error.flatten() })
+    return
+  }
+
+  try {
+    const result = await elevenLabsFetch(
+      `/v1/text-to-speech/${encodeURIComponent(elevenLabsGuideVoiceId)}/stream?output_format=mp3_44100_128`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'audio/mpeg' },
+        body: JSON.stringify(guideSpeechBody(parsed.data.text)),
+      },
+    )
+
+    if (!result.ok || !result.body) {
+      const detail = await result.text()
+      response.status(result.status || 502).json({
+        error: 'ElevenLabs guide speech generation failed.',
+        detail: detail.slice(0, 500),
+      })
+      return
+    }
+
+    response.status(200)
+    response.setHeader('Content-Type', result.headers.get('content-type') || 'audio/mpeg')
+    response.setHeader('Cache-Control', 'no-store')
+    const reader = result.body.getReader()
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      response.write(Buffer.from(value))
+    }
+    response.end()
+  } catch (error) {
+    response.status(502).json({
+      error: error instanceof Error ? error.message : 'Guide speech failed.',
+    })
+  }
+})
+
+const agentTurnRequest = z.object({
+  systemPrompt: z.string().trim().min(20).max(24_000),
+  userText: z.string().trim().min(1).max(12_000),
+  route: z.object({
+    gameSeed: z.number().int().min(1).max(0xffffffff),
+    seatId: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/),
+    seatIds: z.array(z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/)).min(1).max(12),
+    personalityId: z.string().trim().min(1).max(160),
+  }).superRefine((route, context) => {
+    if (!route.seatIds.includes(route.seatId)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'seatId must be present in seatIds.' })
+    }
+    if (new Set(route.seatIds).size !== route.seatIds.length) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'seatIds must be unique.' })
+    }
+  }),
+  temperature: z.number().min(0.35).max(0.9),
+})
+
+function runAgentTurn({
+  signedUrl,
+  systemPrompt,
+  userText,
+  llmModel,
+  temperature,
+  readiness,
+}: {
+  signedUrl: string
+  systemPrompt: string
+  userText: string
+  llmModel?: string
+  temperature: number
+  readiness: AgentReadinessReport
+}) {
+  return new Promise<string>((resolve, reject) => {
+    const socket = new WebSocket(signedUrl)
+    let responseState = createAgentResponseState()
+    let userMessageSent = false
+    let settled = false
+    const timeout = setTimeout(() => fail(new Error('ElevenLabs Agent turn timed out after 30 seconds.')), 30_000)
+
+    const send = (value: unknown) => socket.send(JSON.stringify(value))
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      if (socket.readyState === WebSocket.OPEN) socket.close()
+      reject(error)
+    }
+    const finish = (eventAnswer?: string) => {
+      if (settled) return
+      const answer = (
+        eventAnswer
+        || responseState.completeText
+        || responseState.streamedText
+      ).trim()
+      if (!answer) {
+        fail(new Error('ElevenLabs Agent completed without a response.'))
+        return
+      }
+      settled = true
+      clearTimeout(timeout)
+      socket.close(1000, 'one-shot turn complete')
+      resolve(normalizeAgentAnswer(answer).slice(0, 1_200))
+    }
+
+    socket.on('open', () => {
+      const promptOverride: { prompt: string; llm?: string } = { prompt: systemPrompt }
+      if (llmModel) promptOverride.llm = llmModel
+      const conversationConfigOverride: {
+        agent: { prompt: { prompt: string; llm?: string } }
+        conversation?: { text_only: boolean }
+      } = {
+        agent: { prompt: promptOverride },
+      }
+      if (!readiness.capabilities.textOnlyByDefault && readiness.capabilities.textOnlyOverride) {
+        conversationConfigOverride.conversation = { text_only: true }
+      }
+
+      const initiation: Record<string, unknown> = {
+        type: 'conversation_initiation_client_data',
+        conversation_config_override: conversationConfigOverride,
+      }
+      if (readiness.capabilities.customLlmExtraBody) {
+        initiation.custom_llm_extra_body = { temperature, max_tokens: 220 }
+      }
+      send(initiation)
+    })
+
+    socket.on('message', (raw) => {
+      try {
+        const event = JSON.parse(raw.toString())
+        if (event.type === 'ping') {
+          const wait = Number(event.ping_event?.ping_ms || 0)
+          setTimeout(() => {
+            if (socket.readyState === WebSocket.OPEN) {
+              send({ type: 'pong', event_id: event.ping_event?.event_id })
+            }
+          }, wait)
+          return
+        }
+        if (event.type === 'conversation_initiation_metadata' && !userMessageSent) {
+          userMessageSent = true
+          send({ type: 'user_message', text: userText })
+          return
+        }
+        const progress = reduceAgentResponseEvent(responseState, event)
+        responseState = progress.state
+        if (progress.terminal && userMessageSent) {
+          finish(progress.answer)
+          return
+        }
+        if (event.type === 'client_error' || event.type === 'error') {
+          fail(new Error(`ElevenLabs Agent error: ${JSON.stringify(event).slice(0, 500)}`))
+        }
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error('Invalid ElevenLabs Agent event.'))
+      }
+    })
+    socket.on('error', (error) => fail(error))
+    socket.on('close', (code, reasonBuffer) => {
+      if (settled) return
+      const buffered = (responseState.completeText || responseState.streamedText).trim()
+      if (buffered) {
+        finish(buffered)
+        return
+      }
+      const reason = reasonBuffer.toString().trim()
+      fail(new Error(
+        `ElevenLabs Agent connection closed before the turn completed (code ${code}${reason ? `: ${reason}` : ''}).`,
+      ))
+    })
+  })
+}
+
+app.post('/api/elevenlabs/agent-turn', async (request, response) => {
+  if (!requireAgenticElevenLabs(response)) return
+  const parsed = agentTurnRequest.safeParse(request.body)
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid Agent turn request.', details: parsed.error.flatten() })
+    return
+  }
+  try {
+    const readiness = await getSharedAgentReadiness()
+    if (!readiness.ready) {
+      response.status(503).json({
+        error: 'The shared ElevenLabs Agent is not ready.',
+        detail: readiness.issues.map((issue) => issue.message).join(' '),
+      })
+      return
+    }
+    const llmModels = await getAgentLlmModels()
+    const llmModel = modelForStableAgentSeat(llmModels, parsed.data.route)
+    const signedUrlResult = await elevenLabsFetch(
+      `/v1/convai/conversation/get-signed-url?agent_id=${encodeURIComponent(elevenLabsAgentId!)}`,
+    )
+    if (!signedUrlResult.ok) {
+      response.status(signedUrlResult.status).json({ error: 'Could not authorize the ElevenLabs Agent.' })
+      return
+    }
+    const signedUrlBody = (await signedUrlResult.json()) as { signed_url?: string }
+    if (!signedUrlBody.signed_url) {
+      response.status(502).json({ error: 'ElevenLabs returned no signed Agent URL.' })
+      return
+    }
+    const text = await runAgentTurn({
+      signedUrl: signedUrlBody.signed_url,
+      systemPrompt: parsed.data.systemPrompt,
+      userText: parsed.data.userText,
+      llmModel,
+      temperature: parsed.data.temperature,
+      readiness,
+    })
+    response.setHeader('Cache-Control', 'no-store')
+    response.json({ text, llmModel })
+  } catch (error) {
+    response.status(502).json({ error: error instanceof Error ? error.message : 'ElevenLabs Agent turn failed.' })
+  }
+})
+
+app.use('/api', (_request, response) => {
+  response.status(404).json({ error: 'API route not found.' })
+})
+
+app.use((error: unknown, request: express.Request, response: express.Response, next: express.NextFunction) => {
+  const status = error && typeof error === 'object' && 'status' in error
+    ? Number(error.status)
+    : 0
+  if (request.path.startsWith('/api/') && status === 413) {
+    response.status(413).json({
+      error: 'The microphone recording is too large. Keep the message brief, then try again.',
+    })
+    return
+  }
+  next(error)
+})
+
+export default app
