@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import app from './app.js'
-import vercelHandler from '../api/[...path].js'
+import vercelHandler from '../api/health.js'
 
 describe('Vercel API entry point', () => {
   it('exports the Express app without starting a local listener', () => {
@@ -12,7 +12,13 @@ describe('Vercel API entry point', () => {
 
   it('uses Node ESM-compatible extensions throughout the runtime import chain', () => {
     const runtimeFiles = [
-      'api/[...path].ts',
+      'api/health.ts',
+      'api/elevenlabs/agent-turn.ts',
+      'api/elevenlabs/guide-speech.ts',
+      'api/elevenlabs/models.ts',
+      'api/elevenlabs/speech.ts',
+      'api/elevenlabs/transcribe.ts',
+      'api/elevenlabs/voices.ts',
       'server/app.ts',
       'server/local.ts',
       'server/elevenlabsAgentProtocol.ts',
