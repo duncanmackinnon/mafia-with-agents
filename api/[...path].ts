@@ -1,4 +1,4 @@
-import app from '../server/app'
+import app from '../server/app.js'
 
 /**
  * Vercel routes every /api/* request through this Node function. The Express

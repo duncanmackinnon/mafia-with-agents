@@ -1,4 +1,4 @@
-import type { PersonalityProfile } from './types'
+import type { PersonalityProfile } from './types.js'
 
 export type LlmProvider = 'anthropic' | 'elevenlabs' | 'google' | 'openai' | 'other'
 

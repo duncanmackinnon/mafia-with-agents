@@ -2,20 +2,20 @@ import 'dotenv/config'
 import express from 'express'
 import WebSocket from 'ws'
 import { z } from 'zod'
-import { modelForStableAgentSeat } from '../src/domain/agentRouting'
+import { modelForStableAgentSeat } from '../src/domain/agentRouting.js'
 import {
   createAgentResponseState,
   inspectElevenLabsAgentReadiness,
   normalizeAgentAnswer,
   reduceAgentResponseEvent,
   type AgentReadinessReport,
-} from './elevenlabsAgentProtocol'
+} from './elevenlabsAgentProtocol.js'
 import {
   filterReservedGuideVoice,
   guideSpeechBody,
   guideSpeechRequest,
   resolveGuideVoiceId,
-} from './guideSpeech'
+} from './guideSpeech.js'
 
 export const app = express()
 const elevenLabsBaseUrl = (process.env.ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io').replace(/\/$/, '')

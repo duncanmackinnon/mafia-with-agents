@@ -2,7 +2,7 @@ import express from 'express'
 import { createReadStream, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import app from './app'
+import app from './app.js'
 
 const port = Number(process.env.PORT || 8787)
 const currentDir = dirname(fileURLToPath(import.meta.url))
