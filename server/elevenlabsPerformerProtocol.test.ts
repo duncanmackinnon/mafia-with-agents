@@ -7,8 +7,20 @@ import {
 function performerConfig({
   textOnly = false,
   voiceOverride = true,
+  systemPromptOverride = true,
+  llmOverride = true,
+  firstMessageOverride = true,
   prompt = ELEVENLABS_PERFORMER_PROMPT,
-  clientEvents = ['audio', 'agent_response', 'agent_response_complete'],
+  clientEvents = [
+    'audio',
+    'agent_response',
+    'agent_response_complete',
+    'agent_response_correction',
+    'user_transcript',
+    'tentative_user_transcript',
+    'interruption',
+    'vad_score',
+  ],
   audioFormat = 'pcm_16000',
 } = {}) {
   return {
@@ -22,7 +34,13 @@ function performerConfig({
     },
     platform_settings: {
       overrides: {
-        conversation_config_override: { tts: { voice_id: voiceOverride } },
+        conversation_config_override: {
+          agent: {
+            first_message: firstMessageOverride,
+            prompt: { prompt: systemPromptOverride, llm: llmOverride },
+          },
+          tts: { voice_id: voiceOverride },
+        },
       },
     },
   }
@@ -32,6 +50,12 @@ describe('ElevenLabs performer Agent readiness', () => {
   it('accepts Agent-native audio, completion events, variables, and voice overrides', () => {
     const report = inspectElevenLabsPerformerReadiness(performerConfig())
     expect(report.ready).toBe(true)
+    expect(report.capabilities).toMatchObject({
+      voiceOverride: true,
+      systemPromptOverride: true,
+      llmOverride: true,
+      firstMessageOverride: true,
+    })
     expect(report.capabilities.dynamicVariables).toEqual([
       'personality',
       'seat_name',
@@ -44,6 +68,9 @@ describe('ElevenLabs performer Agent readiness', () => {
     const report = inspectElevenLabsPerformerReadiness(performerConfig({
       textOnly: true,
       voiceOverride: false,
+      systemPromptOverride: false,
+      llmOverride: false,
+      firstMessageOverride: false,
       prompt: 'A static prompt with no variables.',
       clientEvents: ['agent_response'],
       audioFormat: 'ulaw_8000',
@@ -52,9 +79,13 @@ describe('ElevenLabs performer Agent readiness', () => {
     expect(report.ready).toBe(false)
     expect(report.issues.map((issue) => issue.code)).toEqual([
       'voice_override_disabled',
+      'system_prompt_override_disabled',
+      'llm_override_disabled',
+      'first_message_override_disabled',
       'performer_text_only',
       'audio_event_unavailable',
       'response_complete_event_unavailable',
+      'live_conversation_events_unavailable',
       'dynamic_variables_missing',
       'audio_format_unsupported',
     ])

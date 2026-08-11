@@ -1,4 +1,4 @@
-import type { ElevenLabsVoice, Persona, VoiceMode } from '../domain/types'
+import type { ElevenLabsVoice, Persona, PlayerCount, VoiceMode } from '../domain/types'
 
 export interface ProviderStatus {
   ok: boolean
@@ -13,6 +13,13 @@ export interface ProviderStatus {
   /** True only after both remote shared Agents pass their readiness checks. */
   agenticConfigured: boolean
   agenticIssues: string[]
+}
+
+export interface AgentSeatRoute {
+  gameSeed: number
+  seatId: string
+  seatIds: string[]
+  personalityId: string
 }
 
 export async function getProviderStatus(): Promise<ProviderStatus> {
@@ -64,21 +71,19 @@ export async function getElevenLabsAgentTurn({
   userText,
   route,
   temperature,
+  signal,
 }: {
   systemPrompt: string
   userText: string
-  route: {
-    gameSeed: number
-    seatId: string
-    seatIds: string[]
-    personalityId: string
-  }
+  route: AgentSeatRoute
   temperature: number
+  signal?: AbortSignal
 }) {
   const response = await fetch('/api/elevenlabs/agent-turn', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ systemPrompt, userText, route, temperature }),
+    signal,
   })
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
@@ -95,74 +100,98 @@ export async function getElevenLabsAgentTurn({
   }
 }
 
-export interface ElevenLabsAgentAudio {
-  base64: string
-  mimeType: 'audio/wav' | 'audio/mpeg'
-}
-
-export async function getElevenLabsAgentPerformance({
-  draft,
-  voiceId,
-  seat,
-}: {
-  draft: string
-  voiceId: string
-  seat: {
-    name: string
-    personality: string
-    speakingStyle: string
-    voiceSignature: string
-  }
-}) {
-  const response = await fetch('/api/elevenlabs/perform-turn', {
+export async function getElevenLabsLiveSession(route: AgentSeatRoute, signal?: AbortSignal) {
+  const response = await fetch('/api/elevenlabs/live-session', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ draft, voiceId, seat }),
+    body: JSON.stringify({ route }),
+    signal,
   })
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
     const detail = typeof body.detail === 'string' && body.detail.trim()
       ? ` ${body.detail.trim()}`
       : ''
-    throw new Error(`${body.error || 'ElevenLabs performer Agent turn failed.'}${detail}`)
+    throw new Error(`${body.error || 'ElevenLabs live session authorization failed.'}${detail}`)
   }
   const body = await response.json()
-  if (!body.text || !body.audio?.base64 || !body.audio?.mimeType) {
-    throw new Error('The ElevenLabs performer Agent returned an incomplete turn.')
-  }
+  if (!body.conversationToken) throw new Error('ElevenLabs returned no live conversation token.')
   return {
-    text: String(body.text),
-    audio: {
-      base64: String(body.audio.base64),
-      mimeType: String(body.audio.mimeType) as ElevenLabsAgentAudio['mimeType'],
-    },
+    conversationToken: String(body.conversationToken),
+    conversationId: body.conversationId ? String(body.conversationId) : undefined,
+    llmModel: body.llmModel ? String(body.llmModel) : undefined,
   }
-}
-
-export interface ElevenLabsTranscription {
-  text: string
-  languageCode?: string
-  languageProbability?: number
-}
-
-export async function transcribeWithElevenLabs(audio: Blob): Promise<string> {
-  if (!audio.size) throw new Error('No microphone audio was captured.')
-  const response = await fetch('/api/elevenlabs/transcribe', {
-    method: 'POST',
-    headers: { 'content-type': audio.type || 'application/octet-stream' },
-    body: audio,
-  })
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}))
-    throw new Error(body.error || 'ElevenLabs could not transcribe the recording. Try again or type your message.')
-  }
-  const body = (await response.json()) as ElevenLabsTranscription
-  const text = String(body.text ?? '').trim()
-  if (!text) throw new Error('ElevenLabs did not recognize any speech. Try again or type your message.')
-  return text
 }
 
 let cancelActivePlayback: (() => void) | undefined
+let guideAudioPlayer: HTMLAudioElement | undefined
+let preparedGuideOpeningCount: PlayerCount | undefined
+
+function guideAudioElement() {
+  if (guideAudioPlayer) return guideAudioPlayer
+  guideAudioPlayer = new Audio()
+  guideAudioPlayer.preload = 'auto'
+  return guideAudioPlayer
+}
+
+async function playAudioElement(
+  audio: HTMLAudioElement,
+  restart = false,
+  onPlaybackStart?: () => void,
+) {
+  cancelActivePlayback?.()
+  if (restart) {
+    audio.pause()
+    try {
+      audio.currentTime = 0
+    } catch {
+      // A not-yet-buffered media element still begins at zero when play starts.
+    }
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    let started = false
+    let startupTimeout = 0
+    let playbackTimeout = 0
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(startupTimeout)
+      window.clearTimeout(playbackTimeout)
+      audio.onended = null
+      audio.onerror = null
+      audio.onplaying = null
+      if (cancelActivePlayback === cancel) cancelActivePlayback = undefined
+      if (error) reject(error)
+      else resolve()
+    }
+    const cancel = () => {
+      audio.pause()
+      finish()
+    }
+    startupTimeout = window.setTimeout(() => {
+      audio.pause()
+      finish(new Error('The browser did not allow the Guide audio to start.'))
+    }, 8_000)
+    cancelActivePlayback = cancel
+    audio.onended = () => finish()
+    audio.onerror = () => finish(new Error('The generated audio could not be played.'))
+    audio.onplaying = () => {
+      if (started) return
+      started = true
+      window.clearTimeout(startupTimeout)
+      onPlaybackStart?.()
+      playbackTimeout = window.setTimeout(() => {
+        audio.pause()
+        finish()
+      }, 60_000)
+    }
+    void audio.play().catch((error) => finish(
+      error instanceof Error ? error : new Error('The generated audio could not be played.'),
+    ))
+  })
+}
 
 async function playSpeechResponse(response: Response) {
   if (!response.ok) {
@@ -170,41 +199,53 @@ async function playSpeechResponse(response: Response) {
     throw new Error(body.error || 'ElevenLabs speech failed.')
   }
   const objectUrl = URL.createObjectURL(await response.blob())
+  const audio = guideAudioElement()
+  preparedGuideOpeningCount = undefined
+  audio.src = objectUrl
   try {
-    await new Promise<void>((resolve, reject) => {
-      const audio = new Audio(objectUrl)
-      cancelActivePlayback?.()
-      let settled = false
-      let timeout = 0
-      const finish = (error?: Error) => {
-        if (settled) return
-        settled = true
-        window.clearTimeout(timeout)
-        if (cancelActivePlayback === cancel) cancelActivePlayback = undefined
-        if (error) reject(error)
-        else resolve()
-      }
-      const cancel = () => {
-        audio.pause()
-        finish()
-      }
-      timeout = window.setTimeout(() => {
-        audio.pause()
-        finish()
-      }, 35_000)
-      cancelActivePlayback = cancel
-      audio.onended = () => {
-        finish()
-      }
-      audio.onerror = () => {
-        finish(new Error('The generated audio could not be played.'))
-      }
-      void audio.play().catch((error) => finish(
-        error instanceof Error ? error : new Error('The generated audio could not be played.'),
-      ))
-    })
+    await playAudioElement(audio, true)
   } finally {
     URL.revokeObjectURL(objectUrl)
+  }
+}
+
+export function guideOpeningSpeechUrl(playerCount: PlayerCount) {
+  return `/api/elevenlabs/guide-speech?playerCount=${playerCount}`
+}
+
+function openingAudioFor(playerCount: PlayerCount) {
+  const audio = guideAudioElement()
+  if (preparedGuideOpeningCount === playerCount) return audio
+  audio.pause()
+  audio.src = guideOpeningSpeechUrl(playerCount)
+  preparedGuideOpeningCount = playerCount
+  return audio
+}
+
+export function preloadGuideOpening(playerCount: PlayerCount, mode: VoiceMode) {
+  if (mode === 'silent' || typeof Audio === 'undefined') return
+  openingAudioFor(playerCount).load()
+}
+
+export async function speakGuideOpening(
+  playerCount: PlayerCount,
+  mode: VoiceMode,
+  onPlaybackStart?: () => void,
+) {
+  if (mode === 'silent') {
+    return { played: false, source: 'silent' as const }
+  }
+
+  try {
+    await playAudioElement(openingAudioFor(playerCount), true, onPlaybackStart)
+    return { played: true, source: 'elevenlabs' as const }
+  } catch (error) {
+    preparedGuideOpeningCount = undefined
+    return {
+      played: false,
+      source: 'silent' as const,
+      error: error instanceof Error ? error.message : 'ElevenLabs guide opening failed.',
+    }
   }
 }
 
@@ -215,24 +256,6 @@ async function speakGuideWithElevenLabs(text: string) {
     body: JSON.stringify({ text }),
   })
   await playSpeechResponse(response)
-}
-
-export async function playElevenLabsAgentAudio(audio: ElevenLabsAgentAudio) {
-  try {
-    const binary = window.atob(audio.base64)
-    const bytes = new Uint8Array(binary.length)
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index)
-    }
-    await playSpeechResponse(new Response(new Blob([bytes], { type: audio.mimeType })))
-    return { played: true, source: 'elevenlabs' as const }
-  } catch (error) {
-    return {
-      played: false,
-      source: 'silent' as const,
-      error: error instanceof Error ? error.message : 'ElevenLabs Agent audio failed.',
-    }
-  }
 }
 
 export async function speakGuideLine(text: string, mode: VoiceMode) {

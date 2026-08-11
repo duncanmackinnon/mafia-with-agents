@@ -1,6 +1,6 @@
-import type { Persona } from './types'
+import type { Persona, PlayerCount } from './types.js'
 
-export const DEFAULT_PERSONAS: Persona[] = [
+export const ALL_PERSONAS: Persona[] = [
   {
     id: 'mara',
     name: 'Mara Voss',
@@ -81,7 +81,110 @@ export const DEFAULT_PERSONAS: Persona[] = [
       browserHint: 'male',
     },
   },
+  {
+    id: 'cora',
+    name: 'Cora Flint',
+    monogram: 'CF',
+    title: 'The Skeptic',
+    color: '#c78291',
+    bio: 'Treats every neat story as an invitation to find the missing piece.',
+    temperament: 'Patient and hard to impress. Separates confidence from credibility.',
+    negotiationStyle: 'Tests the room’s favorite theory with one inconvenient alternative.',
+    signature: 'A popular answer can still be the easy answer.',
+    voice: {
+      voiceId: '',
+      voiceName: 'Awaiting ElevenLabs voice',
+      browserHint: 'female',
+    },
+  },
+  {
+    id: 'dax',
+    name: 'Dax Rowan',
+    monogram: 'DR',
+    title: 'The Instigator',
+    color: '#bd7658',
+    bio: 'Keeps quiet rooms moving by asking the question nobody wants first.',
+    temperament: 'Bold and socially alert. Comfortable creating useful friction.',
+    negotiationStyle: 'Challenges safe consensus, then compares who explains and who deflects.',
+    signature: 'Pressure is information when you know why you applied it.',
+    voice: {
+      voiceId: '',
+      voiceName: 'Awaiting ElevenLabs voice',
+      browserHint: 'male',
+    },
+  },
+  {
+    id: 'nadia',
+    name: 'Nadia Wren',
+    monogram: 'NW',
+    title: 'The Survivor',
+    color: '#79a88f',
+    bio: 'Tracks shifting alliances and always knows where the next vote could land.',
+    temperament: 'Pragmatic and adaptable. Values a workable coalition over a perfect speech.',
+    negotiationStyle: 'Offers conditional support and makes allies state what would change their minds.',
+    signature: 'A vote without an escape route is just a trap.',
+    voice: {
+      voiceId: '',
+      voiceName: 'Awaiting ElevenLabs voice',
+      browserHint: 'female',
+    },
+  },
+  {
+    id: 'silas',
+    name: 'Silas Grey',
+    monogram: 'SG',
+    title: 'The Contrarian',
+    color: '#8c99c5',
+    bio: 'Looks for the world the table dismissed too quickly.',
+    temperament: 'Independent and precise. Resists momentum until the case survives scrutiny.',
+    negotiationStyle: 'Reconstructs the minority position and asks the majority to disprove it.',
+    signature: 'Consensus is a clue, not a conclusion.',
+    voice: {
+      voiceId: '',
+      voiceName: 'Awaiting ElevenLabs voice',
+      browserHint: 'male',
+    },
+  },
+  {
+    id: 'avery',
+    name: 'Avery Quinn',
+    monogram: 'AQ',
+    title: 'The Observer',
+    color: '#b79a73',
+    bio: 'Speaks sparingly, then notices the detail everyone else normalized.',
+    temperament: 'Reserved and attentive. Weighs omissions as carefully as statements.',
+    negotiationStyle: 'Returns the room to one overlooked exchange and asks for a direct explanation.',
+    signature: 'What went unanswered usually matters.',
+    voice: {
+      voiceId: '',
+      voiceName: 'Awaiting ElevenLabs voice',
+      browserHint: 'neutral',
+    },
+  },
+  {
+    id: 'lena',
+    name: 'Lena Moss',
+    monogram: 'LM',
+    title: 'The Listener',
+    color: '#c38a70',
+    bio: 'Lets people finish, remembers their exact framing, and circles back later.',
+    temperament: 'Empathetic but unsentimental. Notices when tone and incentives stop matching.',
+    negotiationStyle: 'Reflects a claim in neutral language, then asks the speaker to own its consequence.',
+    signature: 'I heard the words. I am checking the reason.',
+    voice: {
+      voiceId: '',
+      voiceName: 'Awaiting ElevenLabs voice',
+      browserHint: 'female',
+    },
+  },
 ]
+
+/** The original quick-game cast remains the default for engine callers and tests. */
+export const DEFAULT_PERSONAS: Persona[] = ALL_PERSONAS.slice(0, 5)
+
+export function personasForPlayerCount(playerCount: PlayerCount) {
+  return ALL_PERSONAS.slice(0, playerCount - 1)
+}
 
 const AGENT_NAMES = {
   female: [

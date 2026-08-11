@@ -8,16 +8,15 @@ import {
   Eye,
   EyeOff,
   HeartPulse,
+  Hourglass,
   Info,
   LoaderCircle,
   LockKeyhole,
   Mic,
   Moon,
   MoonStar,
-  Send,
   Settings2,
   Shield,
-  Square,
   Skull,
   Sparkles,
   SunMedium,
@@ -49,23 +48,32 @@ import {
   setPhase,
   voteSummary,
 } from './domain/gameEngine'
+import {
+  describeDiscussionTime,
+  discussionDurationSeconds,
+  discussionSecondsRemaining,
+  formatDiscussionTime,
+} from './domain/discussionClock'
 import { estimatedGuideReadingMs, guideCue, type GuideStep } from './domain/onboarding'
-import { buildAgentPrompt } from './domain/prompts'
-import { assignSeededAgentNames, DEFAULT_PERSONAS, ROLE_BRIEFS, ROLE_LABELS } from './domain/roster'
+import { buildAgentPrompt, buildLiveAgentPrompt } from './domain/prompts'
+import { ALL_PERSONAS, assignSeededAgentNames, ROLE_BRIEFS, ROLE_LABELS } from './domain/roster'
 import { selectAgentSpeakers } from './domain/turnOrder'
-import type { ElevenLabsVoice, GameState, Persona, Player, Role, VoiceMode } from './domain/types'
-import { useSpeechInput, type SpeechInputMode, type SpeechInputStatus } from './hooks/useSpeechInput'
+import type { ElevenLabsVoice, GameState, Persona, Player, PlayerCount, Role, VoiceMode } from './domain/types'
 import {
   assignAvailableElevenLabsVoices,
-  getElevenLabsAgentPerformance,
-  getElevenLabsVoices,
   getElevenLabsAgentTurn,
+  getElevenLabsLiveSession,
+  getElevenLabsVoices,
   getProviderStatus,
-  playElevenLabsAgentAudio,
+  preloadGuideOpening,
+  speakGuideOpening,
   speakGuideLine,
   stopSpeaking,
-  transcribeWithElevenLabs,
 } from './services/elevenlabs'
+import {
+  preloadLiveAgentRuntime,
+  runLiveAgentConversation,
+} from './services/liveAgentConversation'
 
 const delay = (milliseconds: number) => new Promise((resolve) => window.setTimeout(resolve, milliseconds))
 
@@ -98,6 +106,11 @@ function currentPhaseLabel(game: GameState) {
   return game.phase.charAt(0).toUpperCase() + game.phase.slice(1)
 }
 
+function discussionAgentLimit(game: GameState) {
+  if (game.round === 1) return 2
+  return game.players.length >= 12 ? 4 : undefined
+}
+
 function roleActionCopy(role: Role) {
   if (role === 'mafia') return { title: 'Choose who disappears', detail: 'Your living Mafia partner is protected from selection.' }
   if (role === 'sheriff') return { title: 'Choose an investigation', detail: 'At dawn, only you will see whether the player is Mafia.' }
@@ -106,6 +119,14 @@ function roleActionCopy(role: Role) {
 }
 
 function agentTurnInstruction(state: GameState, speaker: Player) {
+  const publicPlayerSpeechCount = state.transcript.filter(
+    (item) => item.kind === 'speech' && item.phase === 'discussion',
+  ).length
+  const hasConfirmedMafia = Object.values(speaker.knowledge).includes('mafia')
+  if (state.round === 1 && publicPlayerSpeechCount < 3 && !hasConfirmedMafia) {
+    return 'This is the evidence-gathering opening. Do not accuse, shade, pressure, or name a specific suspect. Admit uncertainty, establish one useful method, or ask one neutral and answerable question.'
+  }
+
   const latestPublic = [...state.transcript]
     .reverse()
     .find((item) => item.kind !== 'private' && item.speakerId !== speaker.id)
@@ -116,12 +137,39 @@ function agentTurnInstruction(state: GameState, speaker: Player) {
     : 'Advance the discussion: give one public reason for your strongest current read, distinguish observation from inference, and end with a concrete question or commitment.'
 }
 
+function correctLatestAgentSpeech(
+  state: GameState,
+  speakerId: string,
+  original: string,
+  corrected: string,
+) {
+  let index = -1
+  for (let itemIndex = state.transcript.length - 1; itemIndex >= 0; itemIndex -= 1) {
+    const item = state.transcript[itemIndex]
+    if (
+      item.kind === 'speech'
+      && item.speakerId === speakerId
+      && (item.text === original || item.text.startsWith(original) || original.startsWith(item.text))
+    ) {
+      index = itemIndex
+      break
+    }
+  }
+  if (index < 0 || !corrected.trim()) return state
+  return {
+    ...state,
+    transcript: state.transcript.map((item, itemIndex) =>
+      itemIndex === index ? { ...item, text: corrected.trim() } : item),
+  }
+}
+
 export function App() {
   const [userName, setUserName] = useState('Duncan')
+  const [playerCount, setPlayerCount] = useState<PlayerCount>(6)
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('silent')
   const [pace, setPace] = useState<'measured' | 'lively'>('measured')
   const [gameSeed, setGameSeed] = useState(createSeedLabel)
-  const [personas, setPersonas] = useState<Persona[]>(DEFAULT_PERSONAS)
+  const [personas, setPersonas] = useState<Persona[]>(ALL_PERSONAS)
   const [providerConfigured, setProviderConfigured] = useState(false)
   const [agentCredentialsConfigured, setAgentCredentialsConfigured] = useState(false)
   const [agenticConfigured, setAgenticConfigured] = useState(false)
@@ -140,26 +188,60 @@ export function App() {
   const [guideStep, setGuideStep] = useState<GuideStep | null>(null)
   const [guideSpeaking, setGuideSpeaking] = useState(false)
   const [notice, setNotice] = useState('')
+  const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([])
+  const [selectedMicrophoneId, setSelectedMicrophoneId] = useState('')
+  const [liveStatus, setLiveStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'disconnecting'>('disconnected')
+  const [liveMode, setLiveMode] = useState<'speaking' | 'listening'>('listening')
+  const [liveSeatName, setLiveSeatName] = useState('')
+  const [discussionSecondsLeft, setDiscussionSecondsLeft] = useState(() => discussionDurationSeconds(6))
+  const [liveTableStarted, setLiveTableStarted] = useState(false)
   const cancelledRef = useRef(false)
   const guideRunRef = useRef(0)
+  const guideSkippedRef = useRef(false)
   const guideAudioNoticeShownRef = useRef(false)
+  const guideOpeningPlaybackRef = useRef<{
+    runId: number
+    promise: ReturnType<typeof speakGuideOpening>
+  } | null>(null)
   const runtimeRef = useRef({ muted, pace, voiceMode })
+  const liveRoundAbortRef = useRef<AbortController | null>(null)
+  const agentRoundRunningRef = useRef(false)
+  const livePermissionGrantedRef = useRef(false)
+  const discussionDeadlineRef = useRef<number | null>(null)
   const setupPersonas = useMemo(
     () => assignSeededAgentNames(personas, hashGameSeed(gameSeed || 'mafia-preview')),
     [gameSeed, personas],
   )
+  const activeSetupPersonas = setupPersonas.slice(0, playerCount - 1)
 
   useEffect(() => {
     runtimeRef.current = { muted, pace, voiceMode }
   }, [muted, pace, voiceMode])
 
-  const speechInput = useSpeechInput(
-    useCallback((text: string) => setDraft(text), []),
-    {
-      transcribe: providerConfigured ? transcribeWithElevenLabs : undefined,
-      preferRemote: providerConfigured,
-    },
-  )
+  useEffect(() => {
+    void preloadLiveAgentRuntime().catch(() => undefined)
+  }, [])
+
+  const refreshAudioInputs = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return
+    try {
+      const devices = (await navigator.mediaDevices.enumerateDevices())
+        .filter((device) => device.kind === 'audioinput')
+      setAudioInputs(devices)
+      setSelectedMicrophoneId((current) =>
+        current && devices.some((device) => device.deviceId === current)
+          ? current
+          : devices[0]?.deviceId ?? '')
+    } catch {
+      setAudioInputs([])
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshAudioInputs()
+    navigator.mediaDevices?.addEventListener?.('devicechange', refreshAudioInputs)
+    return () => navigator.mediaDevices?.removeEventListener?.('devicechange', refreshAudioInputs)
+  }, [refreshAudioInputs])
 
   useEffect(() => {
     void getProviderStatus()
@@ -191,8 +273,15 @@ export function App() {
       .finally(() => setLoadingVoices(false))
   }, [providerConfigured])
 
+  useEffect(() => {
+    if (!providerConfigured || muted || voiceMode !== 'elevenlabs') return
+    preloadGuideOpening(playerCount, voiceMode)
+  }, [muted, playerCount, providerConfigured, voiceMode])
+
   useEffect(() => () => {
     cancelledRef.current = true
+    liveRoundAbortRef.current?.abort()
+    guideOpeningPlaybackRef.current = null
     stopSpeaking()
   }, [])
 
@@ -204,113 +293,210 @@ export function App() {
     return next
   }, [])
 
+  const prepareDiscussionClock = useCallback((count: number) => {
+    discussionDeadlineRef.current = null
+    setDiscussionSecondsLeft(discussionDurationSeconds(count))
+  }, [])
+
+  const startDiscussionClock = useCallback((count: number) => {
+    const duration = discussionDurationSeconds(count)
+    if (!discussionDeadlineRef.current) {
+      discussionDeadlineRef.current = Date.now() + duration * 1_000
+    }
+    setDiscussionSecondsLeft(discussionSecondsRemaining(discussionDeadlineRef.current))
+  }, [])
+
   const startGame = () => {
     cancelledRef.current = false
+    liveRoundAbortRef.current?.abort()
+    liveRoundAbortRef.current = null
     const normalizedSeed = gameSeed.trim() || createSeedLabel()
     if (!gameSeed.trim()) setGameSeed(normalizedSeed)
-    const next = createGame({ userName, voiceMode, pace, personas, seed: hashGameSeed(normalizedSeed) })
+    const next = createGame({
+      userName,
+      voiceMode,
+      pace,
+      personas: personas.slice(0, playerCount - 1),
+      seed: hashGameSeed(normalizedSeed),
+    })
     gameRef.current = next
     setGame(next)
     setSelectedTarget('')
     setDraft('')
     setUserHasSpoken(false)
+    setLiveTableStarted(false)
+    setLiveStatus('disconnected')
+    setLiveMode('listening')
+    setLiveSeatName('')
+    prepareDiscussionClock(playerCount)
     setRoleVisible(false)
     setGuideSpeaking(false)
+    guideSkippedRef.current = false
     guideAudioNoticeShownRef.current = false
     guideRunRef.current += 1
+    const guideRunId = guideRunRef.current
+    guideOpeningPlaybackRef.current = null
+    if (!muted && voiceMode === 'elevenlabs') {
+      guideOpeningPlaybackRef.current = {
+        runId: guideRunId,
+        promise: speakGuideOpening(playerCount, voiceMode, () => {
+          if (guideRunRef.current === guideRunId && !cancelledRef.current) setGuideSpeaking(true)
+        }),
+      }
+    }
     setGuideStep('game')
     setNotice('')
   }
 
   const runAgentRound = useCallback(async (limit?: number) => {
-    if (!gameRef.current || processing) return
+    if (!gameRef.current || processing || agentRoundRunningRef.current) return false
+    agentRoundRunningRef.current = true
+    let completed = true
     setProcessing(true)
+    liveRoundAbortRef.current?.abort()
+    const roundAbort = new AbortController()
+    liveRoundAbortRef.current = roundAbort
     const initial = gameRef.current
     const speakers = selectAgentSpeakers(initial, limit)
     const agentSeats = initial.players.filter((player) => !player.isHuman)
 
     try {
       for (const original of speakers) {
-        if (cancelledRef.current || !gameRef.current) break
+        if (cancelledRef.current || roundAbort.signal.aborted || !gameRef.current) {
+          completed = false
+          break
+        }
         const currentSpeaker = gameRef.current.players.find((player) => player.id === original.id)
         if (!currentSpeaker?.alive) continue
-        let line: string
-        let agentAudio: Awaited<ReturnType<typeof getElevenLabsAgentPerformance>>['audio'] | undefined
         if (voiceMode === 'elevenlabs') {
           if (!agenticConfigured) {
-            setNotice('Voice mode needs both the orchestrator and performer Agents. This round was stopped without deterministic substitution.')
+            completed = false
+            setNotice('Voice mode needs both the strategist and live voice Agents. This round was stopped without deterministic substitution.')
             break
           }
           try {
-            const turn = await getElevenLabsAgentTurn({
-              systemPrompt: buildAgentPrompt(gameRef.current, currentSpeaker),
-              userText: agentTurnInstruction(gameRef.current, currentSpeaker),
-              route: {
-                gameSeed: gameRef.current.seed,
-                seatId: currentSpeaker.id,
-                seatIds: agentSeats.map((player) => player.id),
-                personalityId: currentSpeaker.personality.id,
-              },
-              temperature: currentSpeaker.agentRuntime.temperature,
-            })
-            line = turn.text
-            if (turn.llmModel && turn.llmModel !== currentSpeaker.agentRuntime.llmModel) {
+            const current = gameRef.current
+            const route = {
+              gameSeed: current.seed,
+              seatId: currentSpeaker.id,
+              seatIds: agentSeats.map((player) => player.id),
+              personalityId: currentSpeaker.personality.id,
+            }
+            const systemPrompt = buildLiveAgentPrompt(current, currentSpeaker)
+            const [turn, liveAuthorization] = await Promise.all([
+              getElevenLabsAgentTurn({
+                systemPrompt: buildAgentPrompt(current, currentSpeaker),
+                userText: agentTurnInstruction(current, currentSpeaker),
+                route,
+                temperature: currentSpeaker.agentRuntime.temperature,
+                signal: roundAbort.signal,
+              }),
+              getElevenLabsLiveSession(route, roundAbort.signal),
+            ])
+            if (roundAbort.signal.aborted || cancelledRef.current || gameRef.current?.phase !== 'discussion') {
+              completed = false
+              break
+            }
+            const llmModel = liveAuthorization.llmModel ?? turn.llmModel
+            if (llmModel && llmModel !== currentSpeaker.agentRuntime.llmModel) {
               commit((current) => ({
                 ...current,
                 players: current.players.map((player) => player.id === currentSpeaker.id
-                  ? { ...player, agentRuntime: { ...player.agentRuntime, llmModel: turn.llmModel } }
+                  ? { ...player, agentRuntime: { ...player.agentRuntime, llmModel } }
                   : player),
               }))
             }
 
-            if (!muted) {
-              const performance = await getElevenLabsAgentPerformance({
-                draft: line,
-                voiceId: currentSpeaker.voice.voiceId,
-                seat: {
-                  name: currentSpeaker.name,
-                  personality: `${currentSpeaker.personality.label}. ${currentSpeaker.personality.summary} ${currentSpeaker.personality.socialTactic}`,
-                  speakingStyle: currentSpeaker.personality.speakingStyle,
-                  voiceSignature: currentSpeaker.personality.signature,
-                },
-              })
-              line = performance.text
-              agentAudio = performance.audio
-            }
+            commit((current) => ({ ...current, activeSpeakerId: currentSpeaker.id }))
+            setLiveSeatName(currentSpeaker.name)
+            setLiveStatus('connecting')
+            const result = await runLiveAgentConversation({
+              conversationToken: liveAuthorization.conversationToken,
+              systemPrompt,
+              firstMessage: turn.text,
+              llmModel,
+              voiceId: currentSpeaker.voice.voiceId,
+              inputDeviceId: selectedMicrophoneId || undefined,
+              keywords: current.players.map((player) => player.name),
+              dynamicVariables: {
+                seat_name: currentSpeaker.name,
+                personality: `${currentSpeaker.personality.label}. ${currentSpeaker.personality.summary} ${currentSpeaker.personality.socialTactic}`,
+                speaking_style: currentSpeaker.personality.speakingStyle,
+                voice_signature: currentSpeaker.personality.signature,
+              },
+              muted,
+              signal: roundAbort.signal,
+              onAgentMessage: (message) => {
+                commit((latest) => {
+                  const previous = [...latest.transcript].reverse().find(
+                    (item) => item.kind === 'speech' && item.speakerId === currentSpeaker.id,
+                  )
+                  return previous?.text === message
+                    ? latest
+                    : appendTranscript(latest, currentSpeaker.name, message, 'speech', currentSpeaker.id)
+                })
+              },
+              onUserMessage: (message) => {
+                setUserHasSpoken(true)
+                commit((latest) => {
+                  const human = latest.players.find((player) => player.id === latest.userId)!
+                  const previous = [...latest.transcript].reverse().find(
+                    (item) => item.kind === 'speech' && item.speakerId === human.id,
+                  )
+                  return previous?.text === message ? latest : addHumanStatement(latest, message)
+                })
+              },
+              onAgentCorrection: (original, corrected) => {
+                commit((latest) => correctLatestAgentSpeech(latest, currentSpeaker.id, original, corrected))
+              },
+              onModeChange: setLiveMode,
+              onStatusChange: (status) => {
+                setLiveStatus(status)
+                if (status === 'connected') {
+                  livePermissionGrantedRef.current = true
+                  void refreshAudioInputs()
+                }
+              },
+            })
+            if (result.humanSpoke) setUserHasSpoken(true)
+            commit((latest) => ({ ...latest, activeSpeakerId: undefined }))
+            await delay(pace === 'lively' ? 120 : 220)
           } catch (error) {
+            if (roundAbort.signal.aborted || cancelledRef.current) {
+              completed = false
+              break
+            }
+            completed = false
             const detail = error instanceof Error ? error.message : 'Unknown Agent error.'
-            setNotice(`${currentSpeaker.name}'s live Agent pipeline failed: ${detail}`)
+            setNotice(`${currentSpeaker.name}'s live conversation failed: ${detail}`)
             commit((current) => appendTranscript(
               current,
               'System',
-              `${currentSpeaker.name}'s live Agent pipeline failed (${detail.slice(0, 280)}). The rest of this round was stopped; no deterministic dialogue or standalone TTS was substituted.`,
+              `${currentSpeaker.name}'s live conversation failed (${detail.slice(0, 280)}). The rest of this round was stopped; no recorded-message or deterministic voice substitute was used.`,
               'system',
             ))
             break
           }
         } else {
-          line = generateAgentStatement(gameRef.current, currentSpeaker)
-        }
-        commit((current) => ({ ...current, activeSpeakerId: currentSpeaker.id }))
-        await delay(pace === 'lively' ? 180 : 320)
-        commit((current) => appendTranscript(current, currentSpeaker.name, line, 'speech', currentSpeaker.id))
-        if (!muted && agentAudio) {
-          const result = await playElevenLabsAgentAudio(agentAudio)
-          if (result.error) {
-            setNotice(`${currentSpeaker.name}'s Agent-native voice could not be played, so the line was left silent. ${result.error}`)
-          }
-          if (!result.played) await delay(pace === 'lively' ? 320 : 560)
-        } else {
+          const line = generateAgentStatement(gameRef.current, currentSpeaker)
+          commit((current) => ({ ...current, activeSpeakerId: currentSpeaker.id }))
+          await delay(pace === 'lively' ? 180 : 320)
+          commit((current) => appendTranscript(current, currentSpeaker.name, line, 'speech', currentSpeaker.id))
           await delay(pace === 'lively' ? 220 : 360)
+          commit((current) => ({ ...current, activeSpeakerId: undefined }))
+          await delay(pace === 'lively' ? 100 : 220)
         }
-        commit((current) => ({ ...current, activeSpeakerId: undefined }))
-        await delay(pace === 'lively' ? 100 : 220)
       }
     } finally {
       commit((current) => ({ ...current, activeSpeakerId: undefined }))
+      if (liveRoundAbortRef.current === roundAbort) liveRoundAbortRef.current = null
+      setLiveStatus('disconnected')
+      setLiveSeatName('')
       setProcessing(false)
+      agentRoundRunningRef.current = false
     }
-  }, [agenticConfigured, commit, muted, pace, processing, voiceMode])
+    return completed && !roundAbort.signal.aborted && !cancelledRef.current
+  }, [agenticConfigured, commit, muted, pace, processing, refreshAudioInputs, selectedMicrophoneId, voiceMode])
 
   const runAgentRoundRef = useRef(runAgentRound)
   useEffect(() => {
@@ -319,7 +505,8 @@ export function App() {
 
   useEffect(() => {
     if (!guideStep || !gameRef.current) return
-    const runId = ++guideRunRef.current
+    const prestartedOpening = guideStep === 'game' ? guideOpeningPlaybackRef.current : null
+    const runId = prestartedOpening?.runId ?? ++guideRunRef.current
 
     const runGuideStep = async () => {
       const current = gameRef.current
@@ -328,16 +515,22 @@ export function App() {
       const partners = current.players.filter(
         (player) => player.role === 'mafia' && player.id !== human.id,
       )
-      const cue = guideCue(guideStep, human, partners)
+      const cue = guideCue(guideStep, human, partners, current.players.length)
       const runtime = runtimeRef.current
 
-      setGuideSpeaking(true)
-      await delay(180)
-      if (guideRunRef.current !== runId || cancelledRef.current) return
-
+      setGuideSpeaking(guideStep !== 'game')
       const result = runtime.muted
         ? { played: false, source: 'silent' as const }
-        : await speakGuideLine(cue.narration, runtime.voiceMode)
+        : guideStep === 'game'
+          ? await (prestartedOpening?.promise ?? speakGuideOpening(
+            current.players.length as PlayerCount,
+            runtime.voiceMode,
+            () => {
+              if (guideRunRef.current === runId && !cancelledRef.current) setGuideSpeaking(true)
+            },
+          ))
+          : await speakGuideLine(cue.narration, runtime.voiceMode)
+      if (guideOpeningPlaybackRef.current?.runId === runId) guideOpeningPlaybackRef.current = null
       if (guideRunRef.current !== runId || cancelledRef.current) return
 
       if (result.error && !guideAudioNoticeShownRef.current) {
@@ -370,7 +563,7 @@ export function App() {
       if (guideStep === 'discussion') {
         setGuideStep(null)
         await delay(180)
-        await runAgentRoundRef.current(2)
+        if (runtime.voiceMode === 'silent') await runAgentRoundRef.current(2)
         return
       }
       setGuideStep(null)
@@ -380,21 +573,26 @@ export function App() {
   }, [commit, guideStep])
 
   const skipGuide = () => {
+    guideSkippedRef.current = true
     guideRunRef.current += 1
+    guideOpeningPlaybackRef.current = null
     stopSpeaking()
     setGuideSpeaking(false)
     setRoleVisible(true)
     const current = gameRef.current
     if (current?.phase === 'role-reveal') commit((state) => beginNight(state))
     setGuideStep(null)
-    if (current?.phase === 'discussion') {
+    if (current?.phase === 'discussion' && runtimeRef.current.voiceMode === 'silent') {
       void runAgentRoundRef.current(2)
+    } else if (current?.phase === 'discussion' && runtimeRef.current.voiceMode === 'elevenlabs') {
+      setNotice('Coaching is off. Select Join live table once to hear and speak with the players.')
+    } else {
+      setNotice('Coaching is off. Player voices will still be available when the live table opens.')
     }
   }
 
   const submitStatement = async () => {
     if (!draft.trim() || !gameRef.current) return
-    speechInput.stop()
     commit((current) => addHumanStatement(current, draft))
     setDraft('')
     setUserHasSpoken(true)
@@ -403,7 +601,7 @@ export function App() {
       await runAgentRound(2)
       if (gameRef.current?.phase === 'discussion') {
         callVote()
-        if (gameRef.current.round === 1) setGuideStep('vote')
+        if (gameRef.current.round === 1 && !guideSkippedRef.current) setGuideStep('vote')
       }
     }
   }
@@ -414,16 +612,19 @@ export function App() {
     if (gameRef.current?.phase === 'discussion') {
       await delay(pace === 'lively' ? 220 : 380)
       callVote()
-      if (gameRef.current?.round === 1) setGuideStep('vote')
+      if (gameRef.current?.round === 1 && !guideSkippedRef.current) setGuideStep('vote')
     }
   }
 
   const moveToNight = () => {
+    liveRoundAbortRef.current?.abort()
+    discussionDeadlineRef.current = null
     guideRunRef.current += 1
     setGuideStep(null)
     setGuideSpeaking(false)
     setSelectedTarget('')
     setUserHasSpoken(false)
+    setLiveTableStarted(false)
     commit((current) => beginNight(current))
   }
 
@@ -443,22 +644,93 @@ export function App() {
 
   const startDiscussion = async () => {
     setUserHasSpoken(false)
+    setLiveTableStarted(false)
     const next = commit((current) => beginDiscussion(current))
     if (!next) return
+    prepareDiscussionClock(next.players.length)
     await delay(160)
-    if (next.round === 1) {
+    if (next.round === 1 && !guideSkippedRef.current) {
       setGuideStep('discussion')
       return
     }
-    await runAgentRound()
+    if (voiceMode === 'elevenlabs') {
+      if (!livePermissionGrantedRef.current && next.players.find((player) => player.id === next.userId)?.alive) {
+        if (guideSkippedRef.current) {
+          setNotice('Coaching is off. Select Join live table once to hear and speak with the players.')
+        }
+        return
+      }
+      startDiscussionClock(next.players.length)
+      setLiveTableStarted(true)
+      const completed = await runAgentRound(discussionAgentLimit(next))
+      if (completed && gameRef.current?.phase === 'discussion') callVote()
+      if (!completed) {
+        setLiveTableStarted(false)
+        if (gameRef.current?.phase === 'discussion') prepareDiscussionClock(next.players.length)
+      }
+      return
+    }
+    await runAgentRound(discussionAgentLimit(next))
     const currentHuman = gameRef.current?.players.find((player) => player.id === gameRef.current?.userId)
     if (currentHuman && !currentHuman.alive && gameRef.current?.phase === 'discussion') callVote()
   }
 
   const callVote = () => {
+    if (gameRef.current?.phase !== 'discussion') return
+    discussionDeadlineRef.current = null
     setSelectedTarget('')
     commit((current) => setPhase(current, 'vote', 'Every living player writes one name. Votes stay hidden until the count.'))
   }
+
+  const startVoiceDiscussion = async () => {
+    if (!gameRef.current || gameRef.current.phase !== 'discussion' || processing || agentRoundRunningRef.current) return
+    startDiscussionClock(gameRef.current.players.length)
+    setLiveTableStarted(true)
+    const completed = await runAgentRound(discussionAgentLimit(gameRef.current))
+    if (!completed) {
+      setLiveTableStarted(false)
+      if (gameRef.current?.phase === 'discussion') prepareDiscussionClock(gameRef.current.players.length)
+      return
+    }
+    if (gameRef.current?.phase === 'discussion') {
+      callVote()
+      if (gameRef.current.round === 1 && !guideSkippedRef.current) setGuideStep('vote')
+    }
+  }
+
+  const leaveVoiceDiscussion = () => {
+    liveRoundAbortRef.current?.abort()
+    if (gameRef.current?.phase === 'discussion') {
+      callVote()
+      if (gameRef.current.round === 1 && !guideSkippedRef.current) setGuideStep('vote')
+    }
+  }
+
+  useEffect(() => {
+    if (game?.phase !== 'discussion' || !liveTableStarted) return
+
+    let expired = false
+    const updateClock = () => {
+      const deadline = discussionDeadlineRef.current
+      if (!deadline) return
+      const remaining = discussionSecondsRemaining(deadline)
+      setDiscussionSecondsLeft(remaining)
+      if (remaining > 0 || expired) return
+
+      expired = true
+      const current = gameRef.current
+      liveRoundAbortRef.current?.abort()
+      setLiveTableStarted(false)
+      if (current?.phase === 'discussion') {
+        callVote()
+        if (current.round === 1 && !guideSkippedRef.current) setGuideStep('vote')
+      }
+    }
+
+    updateClock()
+    const timer = window.setInterval(updateClock, 250)
+    return () => window.clearInterval(timer)
+  }, [game?.phase, game?.round, liveTableStarted])
 
   const castVote = () => {
     const current = gameRef.current
@@ -470,7 +742,11 @@ export function App() {
 
   const rematch = () => {
     cancelledRef.current = true
+    liveRoundAbortRef.current?.abort()
+    liveRoundAbortRef.current = null
+    discussionDeadlineRef.current = null
     guideRunRef.current += 1
+    guideOpeningPlaybackRef.current = null
     stopSpeaking()
     gameRef.current = null
     setGame(null)
@@ -478,6 +754,8 @@ export function App() {
     setGuideStep(null)
     setGuideSpeaking(false)
     setSettingsOpen(false)
+    setLiveTableStarted(false)
+    setLiveStatus('disconnected')
   }
 
   const updatePersona = (id: string, persona: Persona) => {
@@ -530,6 +808,8 @@ export function App() {
       <SetupScreen
         userName={userName}
         onUserNameChange={setUserName}
+        playerCount={playerCount}
+        onPlayerCountChange={setPlayerCount}
         voiceMode={voiceMode}
         onVoiceModeChange={setVoiceMode}
         pace={pace}
@@ -537,7 +817,7 @@ export function App() {
         gameSeed={gameSeed}
         onGameSeedChange={setGameSeed}
         onRandomizeSeed={() => setGameSeed(createSeedLabel())}
-        personas={setupPersonas}
+        personas={activeSetupPersonas}
         onPersonaChange={updatePersona}
         voices={voices}
         configured={providerConfigured}
@@ -545,6 +825,9 @@ export function App() {
         agenticConfigured={agenticConfigured}
         agenticIssues={agenticIssues}
         loadingVoices={loadingVoices}
+        audioInputs={audioInputs}
+        selectedMicrophoneId={selectedMicrophoneId}
+        onMicrophoneChange={setSelectedMicrophoneId}
         onStart={startGame}
       />
     )
@@ -555,16 +838,21 @@ export function App() {
   const selectableNightTargets = legalNightTargets(game)
   const voteTargets = legalVoteTargets(game)
   const currentTargets = game.phase === 'night' ? selectableNightTargets : voteTargets
-  const activeGuideCue = guideStep ? guideCue(guideStep, human, mafiaPartners) : null
+  const activeGuideCue = guideStep ? guideCue(guideStep, human, mafiaPartners, game.players.length) : null
   const voteTotals = game.votes.reduce<Record<string, number>>((totals, vote) => {
     totals[vote.targetId] = (totals[vote.targetId] ?? 0) + 1
     return totals
   }, {})
+  const discussionLimit = discussionDurationSeconds(game.players.length)
+  const showDiscussionClock = game.phase === 'discussion' && (voiceMode === 'elevenlabs' || liveTableStarted)
+  const discussionProgress = Math.min(1, discussionSecondsLeft / discussionLimit)
+  const discussionClockLow = liveTableStarted && discussionSecondsLeft <= 30
 
   return (
     <div className={[
       'game-shell',
       `phase-${game.phase}`,
+      `player-count-${game.players.length}`,
       activeGuideCue ? 'guide-active' : '',
       activeGuideCue ? `guide-target-${activeGuideCue.target}` : '',
     ].filter(Boolean).join(' ')}>
@@ -606,15 +894,35 @@ export function App() {
         <section className="table-column" aria-label="Mafia table">
           <div className="table-stage">
             <div className="table-aura" aria-hidden="true" />
-            <div className="table-center" aria-hidden="true">
-              {game.phase === 'night' ? <Moon size={27} /> : game.phase === 'dawn' ? <SunMedium size={27} /> : game.phase === 'game-over' ? <Skull size={27} /> : <Shield size={27} />}
-              <span>{game.round === 0 ? 'Prologue' : `Day ${game.round}`}</span>
-              <strong>{guideStep === 'game' ? 'How to play' : currentPhaseLabel(game)}</strong>
-              <i />
-              <small>{game.players.filter((player) => player.alive).length} remain</small>
-            </div>
-
             <div className="seats-grid">
+              <div
+                className={`table-center ${showDiscussionClock ? 'is-discussion-clock' : ''} ${discussionClockLow ? 'is-low' : ''}`}
+                role={showDiscussionClock ? 'timer' : undefined}
+                aria-live={showDiscussionClock ? 'off' : undefined}
+                aria-label={showDiscussionClock ? describeDiscussionTime(discussionSecondsLeft) : undefined}
+                aria-hidden={showDiscussionClock ? undefined : true}
+                style={showDiscussionClock
+                  ? { '--time-progress': discussionProgress } as React.CSSProperties
+                  : undefined}
+              >
+                {showDiscussionClock ? (
+                  <>
+                    <Hourglass size={24} aria-hidden="true" />
+                    <span>Day {game.round} · Discussion</span>
+                    <strong>{formatDiscussionTime(discussionSecondsLeft)}</strong>
+                    <i />
+                    <small>{liveTableStarted ? 'Round remaining' : 'Starts when joined'}</small>
+                  </>
+                ) : (
+                  <>
+                    {game.phase === 'night' ? <Moon size={27} /> : game.phase === 'dawn' ? <SunMedium size={27} /> : game.phase === 'game-over' ? <Skull size={27} /> : <Shield size={27} />}
+                    <span>{game.round === 0 ? 'Prologue' : `Day ${game.round}`}</span>
+                    <strong>{guideStep === 'game' ? 'How to play' : currentPhaseLabel(game)}</strong>
+                    <i />
+                    <small>{game.players.filter((player) => player.alive).length} remain</small>
+                  </>
+                )}
+              </div>
               {game.players.map((player, index) => (
                 <div className={`seat seat-${index}`} key={player.id}>
                   <PlayerCard
@@ -657,14 +965,23 @@ export function App() {
 
             {game.phase === 'discussion' && (
               <DiscussionAction
-                title={guideStep === 'discussion' ? 'Listen to the table first' : processing ? 'The table is making its case…' : human.alive ? 'The floor is yours' : 'You are watching as a spectator'}
-                detail={guideStep === 'discussion' ? 'The Guide will hand the floor to two players before opening your microphone.' : processing ? 'Listen for a contradiction worth carrying into the vote.' : human.alive ? 'Name a player, make a case, or challenge someone directly.' : 'Dead players cannot speak or vote, but the game will continue.'}
+                title={guideStep === 'discussion' ? 'Get ready for the live table' : processing ? 'The table is live…' : human.alive ? voiceMode === 'elevenlabs' ? 'Join the conversation' : 'The floor is yours' : 'You are watching as a spectator'}
+                detail={guideStep === 'discussion' ? `Choose your microphone once. The round can run for up to ${discussionLimit / 60} minutes.` : processing && voiceMode === 'elevenlabs' ? `Speak whenever you want; talking over an Agent interrupts them. This round can run for up to ${discussionLimit / 60} minutes.` : human.alive ? voiceMode === 'elevenlabs' ? `Your microphone streams live; this round can run for up to ${discussionLimit / 60} minutes.` : 'Type one case or challenge for the table.' : 'Dead players cannot speak or vote, but the game will continue.'}
                 draft={draft}
                 setDraft={setDraft}
                 processing={processing || guideStep === 'discussion'}
                 alive={human.alive}
                 hasSpoken={userHasSpoken || !human.alive}
-                speechInput={speechInput}
+                voiceMode={voiceMode}
+                liveStatus={liveStatus}
+                liveMode={liveMode}
+                liveSeatName={liveSeatName}
+                liveTableStarted={liveTableStarted}
+                audioInputs={audioInputs}
+                selectedMicrophoneId={selectedMicrophoneId}
+                onMicrophoneChange={setSelectedMicrophoneId}
+                onStartLive={() => void startVoiceDiscussion()}
+                onLeaveLive={leaveVoiceDiscussion}
                 onSubmit={() => void submitStatement()}
                 onPass={passTurn}
               />
@@ -716,6 +1033,9 @@ export function App() {
           agenticConfigured={agenticConfigured}
           voiceMode={voiceMode}
           onVoiceModeChange={setVoiceMode}
+          audioInputs={audioInputs}
+          selectedMicrophoneId={selectedMicrophoneId}
+          onMicrophoneChange={setSelectedMicrophoneId}
           onPersonaChange={updatePersona}
           onClose={() => setSettingsOpen(false)}
         />
@@ -763,27 +1083,6 @@ function RoleReveal({ human, mafiaPartners }: { human: Player; mafiaPartners: Pl
   )
 }
 
-interface SpeechInputShape {
-  supported: boolean
-  listening: boolean
-  status: SpeechInputStatus
-  mode: SpeechInputMode | null
-  error: string | null
-  start: () => void
-  stop: () => void
-  clearError: () => void
-}
-
-function microphoneStatusCopy(speechInput: SpeechInputShape) {
-  if (speechInput.error) return speechInput.error
-  if (speechInput.status === 'requesting-permission') return 'Starting the microphone — choose Allow if your browser asks…'
-  if (speechInput.status === 'transcribing') return 'Transcribing your recording with ElevenLabs…'
-  if (speechInput.status === 'listening' && speechInput.mode === 'remote') return 'Recording — press stop when you finish, then review the transcript.'
-  if (speechInput.status === 'listening') return 'Listening — your words will appear here as you speak.'
-  if (!speechInput.supported) return 'Voice input is unavailable here. Use Chrome or Edge on localhost/HTTPS, or configure ElevenLabs transcription.'
-  return ''
-}
-
 function DiscussionAction({
   title,
   detail,
@@ -792,7 +1091,16 @@ function DiscussionAction({
   processing,
   alive,
   hasSpoken,
-  speechInput,
+  voiceMode,
+  liveStatus,
+  liveMode,
+  liveSeatName,
+  liveTableStarted,
+  audioInputs,
+  selectedMicrophoneId,
+  onMicrophoneChange,
+  onStartLive,
+  onLeaveLive,
   onSubmit,
   onPass,
 }: {
@@ -803,55 +1111,73 @@ function DiscussionAction({
   processing: boolean
   alive: boolean
   hasSpoken: boolean
-  speechInput: SpeechInputShape
+  voiceMode: VoiceMode
+  liveStatus: 'disconnected' | 'connecting' | 'connected' | 'disconnecting'
+  liveMode: 'speaking' | 'listening'
+  liveSeatName: string
+  liveTableStarted: boolean
+  audioInputs: MediaDeviceInfo[]
+  selectedMicrophoneId: string
+  onMicrophoneChange: (deviceId: string) => void
+  onStartLive: () => void
+  onLeaveLive: () => void
   onSubmit: () => void
   onPass: () => void
 }) {
-  const microphoneCopy = microphoneStatusCopy(speechInput)
-  const microphoneBusy = speechInput.status === 'requesting-permission' || speechInput.status === 'transcribing'
-  const microphoneActive = speechInput.listening || microphoneBusy
-  const microphoneLabel = speechInput.status === 'requesting-permission'
-    ? 'Cancel microphone request'
-    : speechInput.status === 'transcribing'
-      ? 'Cancel transcription'
-      : speechInput.listening
-        ? speechInput.mode === 'remote' ? 'Stop recording and transcribe' : 'Stop listening'
-        : 'Start voice input'
+  const liveCopy = liveStatus === 'connecting'
+    ? `Connecting ${liveSeatName || 'the next player'} to your microphone…`
+    : liveStatus === 'connected' && liveMode === 'speaking'
+      ? `${liveSeatName || 'The Agent'} is speaking. Talk over them to interrupt.`
+      : liveStatus === 'connected'
+        ? 'Your microphone is live. Speak naturally—silence hands the floor onward.'
+        : 'The table is handing the floor to the next player.'
 
   return (
     <div className="discussion-action">
       <div className="action-copy"><span>{processing ? <AudioLines size={16} /> : <Mic size={16} />}</span><div><h2>{title}</h2><p>{detail}</p></div></div>
-      {!processing && alive && !hasSpoken && (
-        <div className="speech-composer">
-          <button
-            type="button"
-            className={`mic-button ${speechInput.listening ? 'is-listening' : ''} ${microphoneBusy ? 'is-busy' : ''}`}
-            disabled={!speechInput.supported}
-            onClick={microphoneActive ? speechInput.stop : speechInput.start}
-            aria-label={microphoneLabel}
-            aria-describedby={microphoneCopy ? 'microphone-feedback' : undefined}
-            title={speechInput.supported ? microphoneLabel : 'Voice input is unavailable; type instead'}
-          >
-            {microphoneBusy ? <LoaderCircle className="spin" size={19} /> : speechInput.listening ? <Square size={16} fill="currentColor" /> : <Mic size={20} />}
-          </button>
-          <label className="composer-field">
-            <span className="sr-only">Your statement</span>
-            <textarea value={draft} maxLength={420} onChange={(event) => setDraft(event.target.value)} placeholder={speechInput.listening ? 'Listening…' : 'Make your case to the table…'} />
-            <small>{draft.length}/420</small>
+      {voiceMode === 'elevenlabs' && alive && (
+        <div className="live-table-control">
+          <label className="microphone-select">
+            <span>Microphone</span>
+            <select value={selectedMicrophoneId} disabled={processing} onChange={(event) => onMicrophoneChange(event.target.value)}>
+              {!audioInputs.length && <option value="">Default microphone</option>}
+              {audioInputs.map((device, index) => (
+                <option key={device.deviceId || `microphone-${index}`} value={device.deviceId}>
+                  {device.label || `Microphone ${index + 1}`}
+                </option>
+              ))}
+            </select>
           </label>
-          <button type="button" className="send-button" onClick={onSubmit} disabled={!draft.trim()} aria-label="Submit statement"><Send size={18} /></button>
-          <button type="button" className="text-action" onClick={onPass}>Pass</button>
-          {microphoneCopy && (
-            <div id="microphone-feedback" className={`mic-feedback ${speechInput.error ? 'is-error' : ''}`} role={speechInput.error ? 'alert' : 'status'}>
-              <span>{microphoneCopy}</span>
-              {speechInput.error && <button type="button" onClick={speechInput.clearError}>Dismiss</button>}
+          {processing ? (
+            <div className={`live-conversation-status is-${liveMode}`} role="status">
+              <span className="live-pulse"><AudioLines size={17} /></span>
+              <div><strong>{liveCopy}</strong><small>Live and interruptible · shared round clock</small></div>
+              <button type="button" className="text-action" onClick={onLeaveLive}>Leave table</button>
             </div>
+          ) : liveTableStarted ? (
+            <AutomaticProgress label="The live table is moving to a vote" />
+          ) : (
+            <button type="button" className="primary-action dock-primary" onClick={onStartLive}>
+              <Mic size={17} /> Join live table
+            </button>
           )}
         </div>
       )}
-      {!processing && hasSpoken && (
-        <AutomaticProgress label={alive ? 'The table responds, then voting begins' : 'The living players are moving to a vote'} />
+      {voiceMode === 'silent' && !processing && alive && !hasSpoken && (
+        <div className="speech-composer is-text-only">
+          <label className="composer-field">
+            <span className="sr-only">Your statement</span>
+            <textarea value={draft} maxLength={420} onChange={(event) => setDraft(event.target.value)} placeholder="Make your case to the table…" />
+            <small>{draft.length}/420</small>
+          </label>
+          <button type="button" className="send-button" onClick={onSubmit} disabled={!draft.trim()} aria-label="Submit statement"><ChevronRight size={18} /></button>
+          <button type="button" className="text-action" onClick={onPass}>Pass</button>
+        </div>
       )}
+      {voiceMode === 'silent' && !processing && hasSpoken && (
+        <AutomaticProgress label="The table responds, then voting begins" />
+      )}
+      {!alive && <AutomaticProgress label="The living players are moving to a vote" />}
     </div>
   )
 }
@@ -941,6 +1267,9 @@ function VoiceSettings({
   agenticConfigured,
   voiceMode,
   onVoiceModeChange,
+  audioInputs,
+  selectedMicrophoneId,
+  onMicrophoneChange,
   onPersonaChange,
   onClose,
 }: {
@@ -951,6 +1280,9 @@ function VoiceSettings({
   agenticConfigured: boolean
   voiceMode: VoiceMode
   onVoiceModeChange: (mode: VoiceMode) => void
+  audioInputs: MediaDeviceInfo[]
+  selectedMicrophoneId: string
+  onMicrophoneChange: (deviceId: string) => void
   onPersonaChange: (id: string, persona: Persona) => void
   onClose: () => void
 }) {
@@ -1017,6 +1349,7 @@ function VoiceSettings({
               </section>
             )}
             <div className="settings-fields">
+              <label><span>Live microphone</span><select value={selectedMicrophoneId} onChange={(event) => onMicrophoneChange(event.target.value)}><option value="">System default</option>{audioInputs.map((device, index) => <option key={device.deviceId || `settings-microphone-${index}`} value={device.deviceId}>{device.label || `Microphone ${index + 1}`}</option>)}</select></label>
               <label><span>ElevenLabs voice</span><select value={selectedPersona.voice.voiceId} disabled={!configured} onChange={(event) => { const voice = voices.find((item) => item.voice_id === event.target.value); onPersonaChange(selectedId, { ...selectedPersona, voice: { ...selectedPersona.voice, voiceId: event.target.value, voiceName: voice?.name ?? 'ElevenLabs voice' } }) }}><option value="">Choose a voice</option>{voices.map((voice) => <option key={voice.voice_id} value={voice.voice_id}>{voice.name}</option>)}</select></label>
             </div>
             <div className="prompt-preview-heading"><span>Redacted prompt preview</span><button type="button" onClick={() => void copyPrompt()}><Copy size={13} /> Copy</button></div>

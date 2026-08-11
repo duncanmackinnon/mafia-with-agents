@@ -15,17 +15,17 @@ describe('Vercel API entry point', () => {
       'api/health.ts',
       'api/elevenlabs/agent-turn.ts',
       'api/elevenlabs/guide-speech.ts',
+      'api/elevenlabs/live-session.ts',
       'api/elevenlabs/models.ts',
-      'api/elevenlabs/perform-turn.ts',
-      'api/elevenlabs/transcribe.ts',
       'api/elevenlabs/voices.ts',
       'server/app.ts',
-      'server/agentAudio.ts',
       'server/local.ts',
       'server/elevenlabsAgentProtocol.ts',
       'server/elevenlabsPerformerProtocol.ts',
       'server/guideSpeech.ts',
       'src/domain/agentRouting.ts',
+      'src/domain/onboarding.ts',
+      'src/domain/roster.ts',
     ]
 
     for (const file of runtimeFiles) {

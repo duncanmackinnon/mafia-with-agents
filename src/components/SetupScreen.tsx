@@ -12,11 +12,13 @@ import {
   Users,
 } from 'lucide-react'
 import { PERSONALITY_VARIATION_COUNTS } from '../domain/personalities'
-import type { ElevenLabsVoice, Persona, VoiceMode } from '../domain/types'
+import type { ElevenLabsVoice, Persona, PlayerCount, VoiceMode } from '../domain/types'
 
 interface SetupScreenProps {
   userName: string
   onUserNameChange: (name: string) => void
+  playerCount: PlayerCount
+  onPlayerCountChange: (count: PlayerCount) => void
   voiceMode: VoiceMode
   onVoiceModeChange: (mode: VoiceMode) => void
   pace: 'measured' | 'lively'
@@ -32,12 +34,17 @@ interface SetupScreenProps {
   agenticConfigured: boolean
   agenticIssues: string[]
   loadingVoices: boolean
+  audioInputs: MediaDeviceInfo[]
+  selectedMicrophoneId: string
+  onMicrophoneChange: (deviceId: string) => void
   onStart: () => void
 }
 
 export function SetupScreen({
   userName,
   onUserNameChange,
+  playerCount,
+  onPlayerCountChange,
   voiceMode,
   onVoiceModeChange,
   pace,
@@ -53,11 +60,16 @@ export function SetupScreen({
   agenticConfigured,
   agenticIssues,
   loadingVoices,
+  audioInputs,
+  selectedMicrophoneId,
+  onMicrophoneChange,
   onStart,
 }: SetupScreenProps) {
   const missingVoiceCount = personas.filter((persona) => !persona.voice.voiceId).length
   const waitingForVoices = voiceMode === 'elevenlabs' && (loadingVoices || missingVoiceCount > 0)
   const waitingForAgentRepair = voiceMode === 'elevenlabs' && !agenticConfigured
+  const mafiaCount = playerCount === 12 ? 3 : 2
+  const villagerCount = playerCount - mafiaCount - 2
 
   return (
     <div className="setup-shell">
@@ -84,7 +96,7 @@ export function SetupScreen({
           <div className="eyebrow"><Sparkles size={13} /> A tiny town with big secrets</div>
           <h1 id="setup-title">Tonight, someone<br /><em>is absolutely lying.</em></h1>
           <p className="setup-lede">
-            Pick a name, meet five suspicious strangers, and make wildly confident accusations.
+            Pick a name, meet {personas.length} suspicious strangers, and make wildly confident accusations.
             It&apos;s only a game. Probably.
           </p>
 
@@ -127,6 +139,30 @@ export function SetupScreen({
           />
 
           <fieldset className="choice-fieldset">
+            <legend>How crowded is the town?</legend>
+            <div className="choice-grid">
+              <button
+                className={`choice-button ${playerCount === 6 ? 'is-selected' : ''}`}
+                type="button"
+                aria-pressed={playerCount === 6}
+                onClick={() => onPlayerCountChange(6)}
+              >
+                <Users size={18} />
+                <span><strong>6 players</strong><small>Quick game · 2 Mafia</small></span>
+              </button>
+              <button
+                className={`choice-button ${playerCount === 12 ? 'is-selected' : ''}`}
+                type="button"
+                aria-pressed={playerCount === 12}
+                onClick={() => onPlayerCountChange(12)}
+              >
+                <Users size={18} />
+                <span><strong>12 players</strong><small>Full village · 3 Mafia</small></span>
+              </button>
+            </div>
+          </fieldset>
+
+          <fieldset className="choice-fieldset">
             <legend>How should the town sound?</legend>
             <div className="choice-grid">
               <button
@@ -147,10 +183,25 @@ export function SetupScreen({
                 onClick={() => onVoiceModeChange('elevenlabs')}
               >
                 <Headphones size={18} />
-                <span><strong>Let them talk</strong><small>{agenticConfigured ? 'Two shared Agents, five personalities' : configured ? 'Voice Agents need setup' : 'Voices need a key'}</small></span>
+                <span><strong>Let them talk</strong><small>{agenticConfigured ? 'Live mic, interruptible Agents' : configured ? 'Voice Agents need setup' : 'Voices need a key'}</small></span>
               </button>
             </div>
           </fieldset>
+
+          {voiceMode === 'elevenlabs' && (
+            <label className="setup-microphone-field">
+              <span><Mic2 size={14} /> Your microphone</span>
+              <select value={selectedMicrophoneId} onChange={(event) => onMicrophoneChange(event.target.value)}>
+                <option value="">System default</option>
+                {audioInputs.map((device, index) => (
+                  <option key={device.deviceId || `setup-microphone-${index}`} value={device.deviceId}>
+                    {device.label || `Microphone ${index + 1}`}
+                  </option>
+                ))}
+              </select>
+              <small>Permission is requested when you join the first live discussion.</small>
+            </label>
+          )}
 
           <fieldset className="choice-fieldset">
             <legend>How fast should everyone panic?</legend>
@@ -204,7 +255,7 @@ export function SetupScreen({
                 <p className="inline-note">
                   {agentCredentialsConfigured
                     ? `One or both shared Agents are not ready: ${agenticIssues.join(' ') || 'their permissions could not be verified.'} Run npm run setup:agents, then restart this server.`
-                    : <>Add the shared orchestrator <code>ELEVENLABS_AGENT_ID</code> and performer <code>ELEVENLABS_VOICE_AGENT_ID</code>. The performer receives every seat personality dynamically, so no per-seat Agent setup is needed.</>}
+                    : <>Add the shared strategist <code>ELEVENLABS_AGENT_ID</code> and live voice <code>ELEVENLABS_VOICE_AGENT_ID</code>. The voice Agent receives every seat personality dynamically, so no per-seat Agent setup is needed.</>}
                 </p>
               )}
               {personas.map((persona) => (
@@ -234,7 +285,7 @@ export function SetupScreen({
               ))}
               <p className="voice-lab-footnote">
                 {agenticConfigured
-                  ? 'The private orchestrator plans each turn; one shared performer Agent receives the seat personality and voice dynamically. Distinct voices remain editable here.'
+                  ? 'The private strategist plans each opening; one shared live Agent receives the seat prompt, personality, LLM, and voice dynamically. Distinct voices remain editable here.'
                   : agentCredentialsConfigured
                     ? 'Both Agent IDs were found, but one of their required capabilities is not ready yet.'
                     : 'The credential-free demo keeps decisions and dialogue local and text-only.'}
@@ -258,14 +309,14 @@ export function SetupScreen({
                 ? loadingVoices
                   ? 'Loading and assigning ElevenLabs voices…'
                   : `Choose a voice for ${missingVoiceCount} remaining ${missingVoiceCount === 1 ? 'seat' : 'seats'}.`
-                : 'Six players · two liars · one very bad alibi'}
+                : `${playerCount} players · ${mafiaCount} liars · one very bad alibi`}
           </p>
         </section>
       </main>
 
       <footer className="setup-footer">
         <span>In the box</span>
-        <strong>2 Mafia</strong><i /> <strong>1 Sheriff</strong><i /> <strong>1 Doctor</strong><i /> <strong>2 Villagers</strong>
+        <strong>{mafiaCount} Mafia</strong><i /> <strong>1 Sheriff</strong><i /> <strong>1 Doctor</strong><i /> <strong>{villagerCount} Villagers</strong>
       </footer>
     </div>
   )

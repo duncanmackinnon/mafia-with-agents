@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PERSONAS } from '../domain/roster'
 import {
   assignAvailableElevenLabsVoices,
-  getElevenLabsAgentPerformance,
   getElevenLabsAgentTurn,
+  getElevenLabsLiveSession,
+  guideOpeningSpeechUrl,
+  speakGuideOpening,
   speakGuideLine,
 } from './elevenlabs'
 
@@ -11,6 +13,7 @@ afterEach(() => vi.restoreAllMocks())
 
 describe('ElevenLabs Agent adapter', () => {
   it('sends an automatic route and never accepts a browser-selected Agent or LLM ID', async () => {
+    const controller = new AbortController()
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
       JSON.stringify({ text: 'My read is still moving.', llmModel: 'gemini-2.5-flash' }),
       { status: 200, headers: { 'content-type': 'application/json' } },
@@ -26,12 +29,14 @@ describe('ElevenLabs Agent adapter', () => {
         personalityId: 'empath:calibrated:bridge-builder',
       },
       temperature: 0.63,
+      signal: controller.signal,
     })
 
     const [, init] = fetchMock.mock.calls[0]
     const payload = JSON.parse(String(init?.body))
     expect(payload.route).toEqual(expect.objectContaining({ gameSeed: 117, seatId: 'june' }))
     expect(payload.temperature).toBe(0.63)
+    expect(init?.signal).toBe(controller.signal)
     expect(payload).not.toHaveProperty('agentId')
     expect(payload).not.toHaveProperty('llmModel')
     expect(result).toEqual({ text: 'My read is still moving.', llmModel: 'gemini-2.5-flash' })
@@ -50,36 +55,36 @@ describe('ElevenLabs Agent adapter', () => {
     expect(new Set(assigned.map((persona) => persona.voice.voiceId)).size).toBe(DEFAULT_PERSONAS.length)
   })
 
-  it('passes personality variables and a voice override to one shared performer Agent', async () => {
+  it('requests a short-lived browser session without exposing an Agent ID or API key', async () => {
+    const controller = new AbortController()
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
       JSON.stringify({
-        text: 'I am not buying that reversal.',
-        audio: { base64: 'UklGRg==', mimeType: 'audio/wav' },
+        conversationToken: 'short-lived-token',
+        conversationId: 'conversation-1',
+        llmModel: 'gemini-2.5-flash',
       }),
       { status: 200, headers: { 'content-type': 'application/json' } },
     ))
 
-    const result = await getElevenLabsAgentPerformance({
-      draft: 'I am not buying that reversal.',
-      voiceId: 'voice-1',
-      seat: {
-        name: 'Mara Voss',
-        personality: 'Direct, evidence-led prosecutor.',
-        speakingStyle: 'Short declarative sentences.',
-        voiceSignature: 'A clean theory beats a cloud of maybes.',
-      },
-    })
+    const result = await getElevenLabsLiveSession({
+      gameSeed: 117,
+      seatId: 'june',
+      seatIds: ['mara', 'theo', 'june', 'elias', 'rook'],
+      personalityId: 'empath:calibrated:bridge-builder',
+    }, controller.signal)
 
     const [, init] = fetchMock.mock.calls[0]
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/elevenlabs/perform-turn')
-    expect(JSON.parse(String(init?.body))).toEqual(expect.objectContaining({
-      voiceId: 'voice-1',
-      seat: expect.objectContaining({
-        name: 'Mara Voss',
-        personality: 'Direct, evidence-led prosecutor.',
-      }),
-    }))
-    expect(result.text).toBe('I am not buying that reversal.')
+    const payload = JSON.parse(String(init?.body))
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/elevenlabs/live-session')
+    expect(payload.route).toEqual(expect.objectContaining({ gameSeed: 117, seatId: 'june' }))
+    expect(payload).not.toHaveProperty('agentId')
+    expect(payload).not.toHaveProperty('apiKey')
+    expect(init?.signal).toBe(controller.signal)
+    expect(result).toEqual({
+      conversationToken: 'short-lived-token',
+      conversationId: 'conversation-1',
+      llmModel: 'gemini-2.5-flash',
+    })
   })
 
   it('requests guide speech with text only and leaves a failed cue silent', async () => {
@@ -110,5 +115,14 @@ describe('ElevenLabs Agent adapter', () => {
       source: 'silent',
     })
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('uses a cacheable GET URL for the fixed opening and stays silent in text mode', async () => {
+    expect(guideOpeningSpeechUrl(6)).toBe('/api/elevenlabs/guide-speech?playerCount=6')
+    expect(guideOpeningSpeechUrl(12)).toBe('/api/elevenlabs/guide-speech?playerCount=12')
+    await expect(speakGuideOpening(12, 'silent')).resolves.toEqual({
+      played: false,
+      source: 'silent',
+    })
   })
 })

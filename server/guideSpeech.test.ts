@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_GUIDE_VOICE_ID,
   filterReservedGuideVoice,
+  guideOpeningRequest,
   GUIDE_TTS_MODEL_ID,
   GUIDE_VOICE_SETTINGS,
   guideSpeechBody,
@@ -35,6 +36,13 @@ describe('guide speech configuration', () => {
       text: 'Here is your role.',
       voiceId: 'player-controlled-voice',
     }).success).toBe(false)
+  })
+
+  it('accepts only the two cacheable opening sizes', () => {
+    expect(guideOpeningRequest.parse({ playerCount: '6' }).playerCount).toBe(6)
+    expect(guideOpeningRequest.parse({ playerCount: '12' }).playerCount).toBe(12)
+    expect(guideOpeningRequest.safeParse({ playerCount: '8' }).success).toBe(false)
+    expect(guideOpeningRequest.safeParse({ playerCount: '12', text: 'override' }).success).toBe(false)
   })
 })
 

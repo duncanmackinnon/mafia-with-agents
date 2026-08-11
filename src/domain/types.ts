@@ -13,6 +13,8 @@ export type Winner = 'town' | 'mafia'
 
 export type VoiceMode = 'silent' | 'elevenlabs'
 
+export type PlayerCount = 6 | 12
+
 export interface VoiceConfig {
   voiceId: string
   voiceName: string

@@ -51,7 +51,7 @@ function shuffled<T>(items: T[], seed: number) {
 }
 
 function roleDeck(playerCount: number): Role[] {
-  const mafiaCount = playerCount >= 6 ? 2 : 1
+  const mafiaCount = playerCount >= 12 ? 3 : playerCount >= 6 ? 2 : 1
   const roles: Role[] = [
     ...Array.from({ length: mafiaCount }, () => 'mafia' as const),
     'sheriff',
@@ -384,6 +384,24 @@ function statementStance(player: Player, target: Player) {
 }
 
 export function generateAgentStatement(state: GameState, player: Player) {
+  const publicPlayerSpeechCount = state.transcript.filter(
+    (item) => item.kind === 'speech' && item.phase === 'discussion',
+  ).length
+  const hasConfirmedMafia = Object.values(player.knowledge).includes('mafia')
+  if (state.round === 1 && publicPlayerSpeechCount < 3 && !hasConfirmedMafia) {
+    const frames = player.personality.openingFrames
+    const index = Math.floor(
+      deterministicNoise(
+        state.seed + hashText(player.id),
+        `${player.personality.id}:opening:${publicPlayerSpeechCount}`,
+      ) * Math.max(1, frames.length),
+    )
+    const frame = frames[index] ?? 'I want every player to make one testable claim before I settle on a suspect. {signature}'
+    const opening = fillFrame(frame, { signature: player.personality.signature })
+      .replace(/^Keep me because\s+/i, 'I do not have a real suspect yet. My approach is simple: ')
+    return opening
+  }
+
   const target = speakerTarget(state, player)
   const alternate = alternateTarget(state, player, target?.id)
   if (!target) return 'There is not enough left of the table for a clever theory. I will vote from the record.'

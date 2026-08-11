@@ -138,8 +138,13 @@ export function OnboardingGuide({
         </div>
 
         {onSkip && (
-          <button type="button" className="onboarding-guide-skip" onClick={onSkip}>
-            Skip guide
+          <button
+            type="button"
+            className="onboarding-guide-skip"
+            onClick={onSkip}
+            title="Stops the Guide's voice and hides the remaining coach marks"
+          >
+            Skip coaching
           </button>
         )}
       </div>

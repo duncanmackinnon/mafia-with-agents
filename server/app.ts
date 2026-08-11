@@ -3,7 +3,7 @@ import express from 'express'
 import WebSocket from 'ws'
 import { z } from 'zod'
 import { modelForStableAgentSeat } from '../src/domain/agentRouting.js'
-import { makePlayableAgentAudio, type PlayableAgentAudio } from './agentAudio.js'
+import { gameGuideCue } from '../src/domain/onboarding.js'
 import {
   createAgentResponseState,
   inspectElevenLabsAgentReadiness,
@@ -18,6 +18,7 @@ import {
 } from './elevenlabsPerformerProtocol.js'
 import {
   filterReservedGuideVoice,
+  guideOpeningRequest,
   guideSpeechBody,
   guideSpeechRequest,
   resolveGuideVoiceId,
@@ -125,7 +126,7 @@ async function getPerformerAgentReadiness(force = false): Promise<PerformerReadi
 
   try {
     const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsVoiceAgentId)}`)
-    if (!result.ok) throw new Error(`Performer Agent lookup returned HTTP ${result.status}.`)
+    if (!result.ok) throw new Error(`Live voice Agent lookup returned HTTP ${result.status}.`)
     const report = inspectElevenLabsPerformerReadiness(await result.json())
     performerReadinessCache = { checkedAt: Date.now(), report }
     return report
@@ -133,7 +134,7 @@ async function getPerformerAgentReadiness(force = false): Promise<PerformerReadi
     const report = emptyPerformerReadiness()
     report.issues.push({
       code: 'agent_unreachable',
-      message: `The shared performer Agent could not be verified. ${error instanceof Error ? error.message : 'The Agent lookup failed.'}`,
+      message: `The shared live voice Agent could not be verified. ${error instanceof Error ? error.message : 'The Agent lookup failed.'}`,
     })
     return report
   }
@@ -180,83 +181,10 @@ app.get('/api/health', async (_request, response) => {
         ? orchestratorReadiness?.issues.map((issue) => `Orchestrator: ${issue.message}`) ?? []
         : ['Orchestrator: ELEVENLABS_AGENT_ID is missing.']),
       ...(voiceAgentCredentialsConfigured
-        ? performerReadiness?.issues.map((issue) => `Performer: ${issue.message}`) ?? []
-        : ['Performer: ELEVENLABS_VOICE_AGENT_ID is missing.']),
+        ? performerReadiness?.issues.map((issue) => `Voice Agent: ${issue.message}`) ?? []
+        : ['Voice Agent: ELEVENLABS_VOICE_AGENT_ID is missing.']),
     ],
   })
-})
-
-const microphoneAudioBody = express.raw({
-  type: ['audio/*', 'application/octet-stream'],
-  // Vercel Functions accept request bodies up to 4.5 MB. Keep this lower so
-  // callers receive a clear JSON error from the app rather than a platform 413.
-  limit: '4mb',
-})
-
-function audioFileExtension(contentType: string) {
-  if (contentType.includes('mp4') || contentType.includes('m4a')) return 'm4a'
-  if (contentType.includes('ogg')) return 'ogg'
-  if (contentType.includes('mpeg') || contentType.includes('mp3')) return 'mp3'
-  if (contentType.includes('wav')) return 'wav'
-  return 'webm'
-}
-
-app.post('/api/elevenlabs/transcribe', microphoneAudioBody, async (request, response) => {
-  if (!requireElevenLabs(response)) return
-  if (!Buffer.isBuffer(request.body)) {
-    response.status(415).json({ error: 'Send the microphone recording as an audio/* or application/octet-stream body.' })
-    return
-  }
-  if (request.body.length === 0) {
-    response.status(400).json({ error: 'The microphone recording was empty.' })
-    return
-  }
-
-  const contentType = String(request.headers['content-type'] || 'application/octet-stream').toLowerCase()
-  const form = new FormData()
-  form.append(
-    'file',
-    new Blob([new Uint8Array(request.body)], { type: contentType }),
-    `microphone.${audioFileExtension(contentType)}`,
-  )
-  form.append('model_id', 'scribe_v2')
-  form.append('tag_audio_events', 'false')
-  form.append('diarize', 'false')
-
-  try {
-    const result = await elevenLabsFetch(
-      '/v1/speech-to-text',
-      { method: 'POST', headers: { accept: 'application/json' }, body: form },
-      60_000,
-    )
-    if (!result.ok) {
-      const detail = await result.text()
-      response.status(result.status || 502).json({
-        error: 'ElevenLabs could not transcribe the recording.',
-        detail: detail.slice(0, 500),
-      })
-      return
-    }
-
-    const body = (await result.json()) as {
-      text?: string
-      language_code?: string
-      language_probability?: number
-    }
-    const text = body.text?.trim()
-    if (!text) {
-      response.status(422).json({ error: 'ElevenLabs did not recognize any speech in the recording.' })
-      return
-    }
-    response.setHeader('Cache-Control', 'no-store')
-    response.json({
-      text,
-      languageCode: body.language_code,
-      languageProbability: body.language_probability,
-    })
-  } catch (error) {
-    response.status(502).json({ error: error instanceof Error ? error.message : 'Transcription failed.' })
-  }
 })
 
 app.get('/api/elevenlabs/voices', async (_request, response) => {
@@ -340,6 +268,68 @@ app.get('/api/elevenlabs/models', async (_request, response) => {
   }
 })
 
+async function streamGuideSpeech(
+  text: string,
+  response: express.Response,
+  cacheControl: string,
+) {
+  const result = await elevenLabsFetch(
+    `/v1/text-to-speech/${encodeURIComponent(elevenLabsGuideVoiceId)}/stream?output_format=mp3_44100_128`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'audio/mpeg' },
+      body: JSON.stringify(guideSpeechBody(text)),
+    },
+  )
+
+  if (!result.ok || !result.body) {
+    const detail = await result.text()
+    response.status(result.status || 502).json({
+      error: 'ElevenLabs guide speech generation failed.',
+      detail: detail.slice(0, 500),
+    })
+    return
+  }
+
+  response.status(200)
+  response.setHeader('Content-Type', result.headers.get('content-type') || 'audio/mpeg')
+  response.setHeader('Cache-Control', cacheControl)
+  response.flushHeaders()
+  const reader = result.body.getReader()
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    response.write(Buffer.from(value))
+  }
+  response.end()
+}
+
+app.get('/api/elevenlabs/guide-speech', async (request, response) => {
+  if (!requireElevenLabs(response)) return
+  const parsed = guideOpeningRequest.safeParse(request.query)
+  if (!parsed.success) {
+    response.status(400).json({ error: 'Invalid guide opening request.', details: parsed.error.flatten() })
+    return
+  }
+
+  try {
+    const cue = gameGuideCue(parsed.data.playerCount)
+    await streamGuideSpeech(
+      cue.narration,
+      response,
+      'public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800',
+    )
+  } catch (error) {
+    if (response.headersSent) {
+      response.end()
+      return
+    }
+    response.status(502).json({
+      error: error instanceof Error ? error.message : 'Guide opening failed.',
+    })
+  }
+})
+
 app.post('/api/elevenlabs/guide-speech', async (request, response) => {
   if (!requireElevenLabs(response)) return
   const parsed = guideSpeechRequest.safeParse(request.body)
@@ -349,45 +339,19 @@ app.post('/api/elevenlabs/guide-speech', async (request, response) => {
   }
 
   try {
-    const result = await elevenLabsFetch(
-      `/v1/text-to-speech/${encodeURIComponent(elevenLabsGuideVoiceId)}/stream?output_format=mp3_44100_128`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'audio/mpeg' },
-        body: JSON.stringify(guideSpeechBody(parsed.data.text)),
-      },
-    )
-
-    if (!result.ok || !result.body) {
-      const detail = await result.text()
-      response.status(result.status || 502).json({
-        error: 'ElevenLabs guide speech generation failed.',
-        detail: detail.slice(0, 500),
-      })
+    await streamGuideSpeech(parsed.data.text, response, 'no-store')
+  } catch (error) {
+    if (response.headersSent) {
+      response.end()
       return
     }
-
-    response.status(200)
-    response.setHeader('Content-Type', result.headers.get('content-type') || 'audio/mpeg')
-    response.setHeader('Cache-Control', 'no-store')
-    const reader = result.body.getReader()
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      response.write(Buffer.from(value))
-    }
-    response.end()
-  } catch (error) {
     response.status(502).json({
       error: error instanceof Error ? error.message : 'Guide speech failed.',
     })
   }
 })
 
-const agentTurnRequest = z.object({
-  systemPrompt: z.string().trim().min(20).max(24_000),
-  userText: z.string().trim().min(1).max(12_000),
-  route: z.object({
+const agentRouteRequest = z.object({
     gameSeed: z.number().int().min(1).max(0xffffffff),
     seatId: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/),
     seatIds: z.array(z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/)).min(1).max(12),
@@ -399,7 +363,12 @@ const agentTurnRequest = z.object({
     if (new Set(route.seatIds).size !== route.seatIds.length) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: 'seatIds must be unique.' })
     }
-  }),
+  })
+
+const agentTurnRequest = z.object({
+  systemPrompt: z.string().trim().min(20).max(24_000),
+  userText: z.string().trim().min(1).max(12_000),
+  route: agentRouteRequest,
   temperature: z.number().min(0.35).max(0.9),
 })
 
@@ -564,179 +533,13 @@ app.post('/api/elevenlabs/agent-turn', async (request, response) => {
   }
 })
 
-const performerTurnRequest = z.object({
-  draft: z.string().trim().min(1).max(1_200),
-  voiceId: z.string().trim().min(1).max(128),
-  seat: z.object({
-    name: z.string().trim().min(1).max(80),
-    personality: z.string().trim().min(1).max(2_000),
-    speakingStyle: z.string().trim().min(1).max(600),
-    voiceSignature: z.string().trim().min(1).max(400),
-  }),
-})
+const liveSessionRequest = z.object({ route: agentRouteRequest })
 
-function runPerformerTurn({
-  signedUrl,
-  draft,
-  voiceId,
-  seat,
-}: z.infer<typeof performerTurnRequest> & { signedUrl: string }) {
-  return new Promise<{ text: string; audio: PlayableAgentAudio }>((resolve, reject) => {
-    const socket = new WebSocket(signedUrl)
-    let responseState = createAgentResponseState()
-    let userMessageSent = false
-    let settled = false
-    let outputFormat = ''
-    let encodedAudioSize = 0
-    const audioChunks: string[] = []
-    let finishTimer: NodeJS.Timeout | undefined
-    const timeout = setTimeout(
-      () => fail(new Error('ElevenLabs performer Agent timed out after 45 seconds.')),
-      45_000,
-    )
-
-    const send = (value: unknown) => socket.send(JSON.stringify(value))
-    const fail = (error: Error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timeout)
-      if (finishTimer) clearTimeout(finishTimer)
-      if (socket.readyState === WebSocket.OPEN) socket.close()
-      reject(error)
-    }
-    const finish = () => {
-      if (settled) return
-      const text = (responseState.completeText || responseState.streamedText).trim()
-      if (!text) {
-        fail(new Error('The performer Agent completed without a spoken response.'))
-        return
-      }
-      try {
-        const audio = makePlayableAgentAudio(audioChunks, outputFormat)
-        settled = true
-        clearTimeout(timeout)
-        if (finishTimer) clearTimeout(finishTimer)
-        socket.close(1000, 'one-shot performance complete')
-        resolve({ text: text.slice(0, 1_200), audio })
-      } catch (error) {
-        fail(error instanceof Error ? error : new Error('The performer Agent audio was invalid.'))
-      }
-    }
-    const scheduleFinish = () => {
-      if (settled || !audioChunks.length || !outputFormat) return
-      if (!(responseState.completeText || responseState.streamedText).trim()) return
-      if (finishTimer) clearTimeout(finishTimer)
-      // Some ElevenLabs workspaces expose agent_response_complete in config but
-      // do not emit it. A short audio-quiet window safely completes those turns.
-      finishTimer = setTimeout(finish, 500)
-    }
-
-    socket.on('open', () => {
-      send({
-        type: 'conversation_initiation_client_data',
-        conversation_config_override: { tts: { voice_id: voiceId } },
-        dynamic_variables: {
-          seat_name: seat.name,
-          personality: seat.personality,
-          speaking_style: seat.speakingStyle,
-          voice_signature: seat.voiceSignature,
-        },
-      })
-    })
-
-    socket.on('message', (raw) => {
-      try {
-        const event = JSON.parse(raw.toString()) as Record<string, unknown>
-        if (event.type === 'ping') {
-          const ping = event.ping_event && typeof event.ping_event === 'object'
-            ? event.ping_event as Record<string, unknown>
-            : {}
-          const wait = Number(ping.ping_ms || 0)
-          setTimeout(() => {
-            if (socket.readyState === WebSocket.OPEN) {
-              send({ type: 'pong', event_id: ping.event_id })
-            }
-          }, wait)
-          return
-        }
-        if (event.type === 'conversation_initiation_metadata') {
-          const metadata = event.conversation_initiation_metadata_event
-            && typeof event.conversation_initiation_metadata_event === 'object'
-            ? event.conversation_initiation_metadata_event as Record<string, unknown>
-            : {}
-          outputFormat = typeof metadata.agent_output_audio_format === 'string'
-            ? metadata.agent_output_audio_format
-            : ''
-          if (!userMessageSent) {
-            userMessageSent = true
-            send({
-              type: 'user_message',
-              text: `Perform this approved strategic line faithfully. Return only the in-character spoken line.\n\n<strategic_draft>\n${draft}\n</strategic_draft>`,
-            })
-          }
-          return
-        }
-        if (event.type === 'audio') {
-          const audioEvent = event.audio_event && typeof event.audio_event === 'object'
-            ? event.audio_event as Record<string, unknown>
-            : {}
-          if (typeof audioEvent.audio_base_64 === 'string' && audioEvent.audio_base_64) {
-            encodedAudioSize += audioEvent.audio_base_64.length
-            if (encodedAudioSize > 3_800_000) {
-              fail(new Error('The performer Agent audio exceeded the safe response size.'))
-              return
-            }
-            audioChunks.push(audioEvent.audio_base_64)
-            scheduleFinish()
-          }
-          return
-        }
-        if (event.type === 'agent_response_correction') {
-          const correction = event.agent_response_correction_event
-            && typeof event.agent_response_correction_event === 'object'
-            ? event.agent_response_correction_event as Record<string, unknown>
-            : {}
-          if (typeof correction.corrected_agent_response === 'string') {
-            responseState = { ...responseState, completeText: correction.corrected_agent_response }
-          }
-          return
-        }
-
-        const progress = reduceAgentResponseEvent(responseState, event)
-        responseState = progress.state
-        if (event.type === 'agent_response_complete' && userMessageSent) {
-          finish()
-          return
-        }
-        if (progress.terminal && userMessageSent) scheduleFinish()
-        if (event.type === 'client_error' || event.type === 'error') {
-          fail(new Error(`ElevenLabs performer Agent error: ${JSON.stringify(event).slice(0, 500)}`))
-        }
-      } catch (error) {
-        fail(error instanceof Error ? error : new Error('Invalid ElevenLabs performer event.'))
-      }
-    })
-    socket.on('error', (error) => fail(error))
-    socket.on('close', (code, reasonBuffer) => {
-      if (settled) return
-      const hasText = Boolean((responseState.completeText || responseState.streamedText).trim())
-      if (hasText && audioChunks.length && outputFormat) {
-        finish()
-        return
-      }
-      const reason = reasonBuffer.toString().trim()
-      fail(new Error(
-        `ElevenLabs performer connection closed before audio completed (code ${code}${reason ? `: ${reason}` : ''}).`,
-      ))
-    })
-  })
-}
-
-app.post('/api/elevenlabs/perform-turn', async (request, response) => {
+app.post('/api/elevenlabs/live-session', async (request, response) => {
   if (!requireAgenticElevenLabs(response)) return
-  const parsed = performerTurnRequest.safeParse(request.body)
+  const parsed = liveSessionRequest.safeParse(request.body)
   if (!parsed.success) {
-    response.status(400).json({ error: 'Invalid performer turn request.', details: parsed.error.flatten() })
+    response.status(400).json({ error: 'Invalid live Agent session request.', details: parsed.error.flatten() })
     return
   }
 
@@ -744,30 +547,41 @@ app.post('/api/elevenlabs/perform-turn', async (request, response) => {
     const readiness = await getPerformerAgentReadiness()
     if (!readiness.ready) {
       response.status(503).json({
-        error: 'The shared ElevenLabs performer Agent is not ready.',
+        error: 'The shared ElevenLabs voice Agent is not ready for a live conversation.',
         detail: readiness.issues.map((issue) => issue.message).join(' '),
       })
       return
     }
-    const signedUrlResult = await elevenLabsFetch(
-      `/v1/convai/conversation/get-signed-url?agent_id=${encodeURIComponent(elevenLabsVoiceAgentId!)}`,
+
+    const llmModels = await getAgentLlmModels()
+    const llmModel = modelForStableAgentSeat(llmModels, parsed.data.route)
+    const tokenResult = await elevenLabsFetch(
+      `/v1/convai/conversation/token?agent_id=${encodeURIComponent(elevenLabsVoiceAgentId!)}`,
     )
-    if (!signedUrlResult.ok) {
-      response.status(signedUrlResult.status).json({ error: 'Could not authorize the ElevenLabs performer Agent.' })
-      return
-    }
-    const signedUrlBody = (await signedUrlResult.json()) as { signed_url?: string }
-    if (!signedUrlBody.signed_url) {
-      response.status(502).json({ error: 'ElevenLabs returned no signed performer Agent URL.' })
+    if (!tokenResult.ok) {
+      const detail = (await tokenResult.text()).slice(0, 500)
+      response.status(tokenResult.status || 502).json({
+        error: 'Could not authorize the live ElevenLabs voice Agent.',
+        detail,
+      })
       return
     }
 
-    const turn = await runPerformerTurn({ signedUrl: signedUrlBody.signed_url, ...parsed.data })
+    const body = (await tokenResult.json()) as { token?: string; conversation_id?: string }
+    if (!body.token) {
+      response.status(502).json({ error: 'ElevenLabs returned no WebRTC conversation token.' })
+      return
+    }
+
     response.setHeader('Cache-Control', 'no-store')
-    response.json(turn)
+    response.json({
+      conversationToken: body.token,
+      conversationId: body.conversation_id,
+      llmModel,
+    })
   } catch (error) {
     response.status(502).json({
-      error: error instanceof Error ? error.message : 'ElevenLabs performer Agent turn failed.',
+      error: error instanceof Error ? error.message : 'Live ElevenLabs Agent authorization failed.',
     })
   }
 })
@@ -782,12 +596,6 @@ app.use((error: unknown, request: express.Request, response: express.Response, n
     : 0
   if (!request.path.startsWith('/api/')) {
     next(error)
-    return
-  }
-  if (status === 413) {
-    response.status(413).json({
-      error: 'The microphone recording is too large. Keep the message brief, then try again.',
-    })
     return
   }
   if (response.headersSent) {

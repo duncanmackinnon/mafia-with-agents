@@ -1,22 +1,25 @@
 # Mafia — Voice Game
 
-A complete, voice-first game of Mafia for one human and five distinct AI characters. The game is fully playable without credentials, then upgrades to a two-Agent ElevenLabs pipeline: one private shared orchestrator plans each turn and one shared voice performer receives the current seat's personality and voice dynamically.
+A complete game of Mafia for one human and either five or eleven distinct AI characters. It is fully playable as a deterministic text game without credentials, then upgrades to a two-Agent ElevenLabs system: one private shared strategist plans each opening and one shared live voice Agent receives the current seat's role, personality, LLM, and voice dynamically.
 
 ## What is included
 
-- Six-player rules engine: 2 Mafia, 1 Sheriff, 1 Doctor, 2 Villagers
+- Selectable six-player quick game (2 Mafia, 1 Sheriff, 1 Doctor, 2 Villagers) or 12-player full village (3 Mafia, 1 Sheriff, 1 Doctor, 7 Villagers)
 - Day-zero introductions so the player cannot die before meeting the cast
 - Simultaneous night resolution, Doctor protection, Sheriff investigations, role reveals, votes, ties, eliminations, and win checks
-- Five stable seats/voices with seeded random public names and rotation across 18 strategy-complete archetypes
+- Eleven stable seats/voices with seeded random public names and rotation across 18 strategy-complete archetypes
 - 9,216 deterministic personality profiles composed from archetype, reasoning lens, social tactic, cadence, and numeric behavior traits
 - Private role-scoped prompt builder that excludes private transcript entries from other agents
 - Copyable game seeds that reproduce roles, personality assignments, suspicion updates, local dialogue, live-model assignments against the same model catalog, votes, and night choices
 - Deterministic strategy engine with per-agent suspicion maps and trait-aware discussion, voting, and night targeting
-- Ordered voice queue so characters never talk over one another
-- A silent deterministic text demo plus direct-from-click Web Speech recognition for microphone input
-- Actionable microphone permission/device errors plus a MediaRecorder → ElevenLabs Scribe fallback when configured
+- Sequential Agent seats with natural human barge-in, so the player can interrupt the current speaker without five NPCs talking over one another
+- Rotating four-Agent discussion groups at the 12-player table, keeping large rounds focused while eventually giving every living seat the floor
+- A credential-free deterministic text game with no robotic browser speech
+- Selectable microphone input for the real-time ElevenLabs conversation
+- A central round-table hourglass with one shared discussion cap: up to three minutes for six players or six minutes for twelve
 - Optional private ElevenLabs orchestrator turns using one shared template, app-generated role prompts, and provider-diverse LLM routing with a quality floor
-- Agent-native NPC audio from one shared performer Agent, with dynamic personality variables and per-turn voice overrides instead of standalone TTS
+- Browser-to-Agent WebRTC audio from one shared live voice Agent, with server-authorized short-lived tokens, live VAD, interruption correction, and dynamic prompt/LLM/voice overrides
+- Evidence-gated Day 1 openings: an Agent must gather public statements before accusing a specific player unless the Sheriff has a genuine confirmed result
 - Secure Node proxy: the ElevenLabs API key is never placed in a `VITE_` variable or sent to the browser
 - Responsive lobby, round table, transcript, voting, private role panel, and redacted prompt studio
 
@@ -38,24 +41,24 @@ npm test          # rules, win conditions, voting, and prompt-secrecy tests
 npm run build     # type-check and build the production client
 npm start         # locally serve the API and an existing dist/ build on port 8787
 npm run check:agents  # verify both shared Agent templates
-npm run setup:agents  # configure both; creates the performer when it is missing
+npm run setup:agents  # configure both; creates the live voice Agent when it is missing
 ```
 
 ## Enable ElevenLabs
 
 1. Copy `.env.example` to `.env`.
 2. Set `ELEVENLABS_API_KEY` and the existing private orchestrator's `ELEVENLABS_AGENT_ID` in `.env`.
-3. Run `npm run setup:agents`. It configures the orchestrator and, when `ELEVENLABS_VOICE_AGENT_ID` is blank, creates one shared performer Agent and saves its ID to `.env`.
+3. Run `npm run setup:agents`. It configures the strategist and, when `ELEVENLABS_VOICE_AGENT_ID` is blank, creates one shared live voice Agent and saves its ID to `.env`.
 4. Run `npm run check:agents`, then restart `npm run dev`.
 5. Open **Voice studio** in the lobby to inspect or change the automatically assigned character voices.
 
-There are no per-seat Agent IDs. Mafia rebuilds each NPC's authorized role, beliefs, negotiation strategy, personality, and public context in the app, then sends that private system prompt through a one-shot conversation with the orchestrator. The approved strategic draft is passed to a separate performer Agent with `seat_name`, `personality`, `speaking_style`, and `voice_signature` dynamic variables plus the seat's `voice_id` override. The performer never receives hidden role state or the Sheriff's private ledger.
+There are no per-seat Agent IDs. Mafia rebuilds each NPC's authorized role, beliefs, negotiation strategy, personality, and public context for every turn. The strategist generates the seat's evidence-grounded opening line. That line becomes the live Agent's first message, while the same authorized seat prompt, routed LLM, `seat_name`, `personality`, `speaking_style`, `voice_signature`, and `voice_id` are applied to the WebRTC conversation. This lets follow-up speech reason from the correct role and Sheriff ledger instead of merely performing a frozen draft.
 
 Reasoning LLMs are also automatic. By default, the server discovers the workspace's active catalog from `/v1/convai/llm/list`, removes deprecated entries, excludes lite, nano, mini, Haiku, Qwen, and similar weak models whenever at least two strong providers are available, then builds a provider-diverse live-turn deck. Set the optional comma-separated `ELEVENLABS_LLM_MODELS` variable to use a specific global allowlist instead. The game seed and stable seat deterministically assign that deck, so no personality needs separate ElevenLabs configuration.
 
-The routed orchestrator LLM owns game reasoning; the performer owns delivery. Distinct workspace voices are assigned automatically and can be changed in Voice studio, but there is no separate NPC speech-model selector or `/api/elevenlabs/speech` fallback. In voice mode, a failure in either Agent stops and reports the round instead of substituting deterministic dialogue or robotic browser speech.
+The routed strategist supplies each opening; the routed live Agent owns the ensuing spoken exchange. Distinct workspace voices are assigned automatically and can be changed in Voice studio. There is no standalone NPC TTS endpoint, browser speech fallback, recorded-message review step, or Send button in voice mode. A failure in either Agent stops and reports the round instead of substituting deterministic dialogue or robotic browser speech.
 
-The onboarding guide uses one server-owned ElevenLabs voice that is reserved from the player cast. It explains the rules first, reveals the human role privately second, and coaches the first night, discussion, and vote with visual coach marks. The sequence advances on its own; only real choices such as selecting a target, speaking, or voting require input. It defaults to the neutral River voice; set the optional `ELEVENLABS_GUIDE_VOICE_ID` variable to choose another workspace voice without exposing that choice to the browser.
+The onboarding guide uses one server-owned ElevenLabs voice that is reserved from the player cast. It explains the rules first, reveals the human role privately second, and coaches the first night, discussion, and vote with visual coach marks. The fixed opening cue is preloaded in the lobby through a cacheable streaming response, so playback can begin with the game transition instead of waiting for a complete MP3 download. The sequence advances on its own; only real choices such as selecting a target, speaking, or voting require input. It defaults to the neutral River voice; set the optional `ELEVENLABS_GUIDE_VOICE_ID` variable to choose another workspace voice without exposing that choice to the browser.
 
 ### Deterministic personality testing
 
@@ -78,10 +81,13 @@ The lobby, game table, transcript, onboarding guide, action dock, and voice sett
 
 ### Microphone behavior
 
-- In text Demo mode, Mafia starts browser recognition directly from the mic click. It does not open and immediately close a throwaway microphone stream before dictation begins.
-- Without an ElevenLabs key, current Chrome/Edge browser speech recognition supplies live interim and final text. Typed input always remains available.
-- With `ELEVENLABS_API_KEY` configured, Mafia records a short clip locally, sends it through the server-side proxy to ElevenLabs Scribe v2, and inserts the returned transcript for review before submission.
-- Microphone capture requires `localhost` or HTTPS. Embedded previews and some WebViews block microphone permission; in that case, open `http://127.0.0.1:5173` directly in Chrome or Edge. If permission was previously blocked, use the microphone icon in the address bar to choose **Allow**, then try again.
+- Text mode is intentionally text-only. It never synthesizes NPC speech or pretends a recorded message is a live conversation.
+- In ElevenLabs mode, select a microphone in the lobby, Voice & prompt studio, or live-discussion panel. The chosen device is passed directly to the ElevenLabs WebRTC SDK.
+- Press **Join live table** once for the browser's required microphone permission. After that, speech streams continuously during each active seat; VAD ends human turns automatically and there is nothing to review or send.
+- Speak while an Agent is talking to interrupt it. ElevenLabs stops playback, sends the interruption to the Agent, and returns a corrected truncated transcript for the town record.
+- After a short natural silence, the table hands off to the next NPC automatically. Later rounds reconnect automatically after the first successful join.
+- The central hourglass starts when you join the live table and counts down one shared limit across every Agent handoff. The round can move to voting early when the scheduled conversation finishes.
+- Microphone capture requires `localhost` or HTTPS. Embedded previews and some WebViews block microphone permission; in that case, open the site directly in Chrome or Edge. If permission was previously blocked, use the microphone icon in the address bar to choose **Allow**, then try again.
 
 ### ElevenLabs Agent checklist
 
@@ -95,26 +101,28 @@ The private orchestrator uses `ELEVENLABS_AGENT_ID`. In that template's Security
 - Keep the template neutral and free of privileged tools or knowledge bases; all game-specific behavior comes from the private runtime prompt.
 - Keep this Agent text-only. It never produces player audio.
 
-The shared performer uses `ELEVENLABS_VOICE_AGENT_ID`. It must:
+The shared live voice Agent uses `ELEVENLABS_VOICE_AGENT_ID`. It must:
 
 - Run with text-only mode disabled.
 - Include the `seat_name`, `personality`, `speaking_style`, and `voice_signature` variables in its system prompt.
+- Allow the **System prompt**, **LLM**, and **First message** overrides.
 - Allow the **Voice ID** override.
-- Emit `audio`, a text response event, and `agent_response_complete` client events.
-- Have no privileged game tools or hidden knowledge. It sees only the orchestrator-approved draft and role-safe delivery variables.
+- Emit `audio`, `agent_response`, `agent_response_complete`, `agent_response_correction`, `user_transcript`, `tentative_user_transcript`, `interruption`, and `vad_score` client events.
+- Use normal turn eagerness, a 30-second turn timeout, interruptions enabled, and soft-timeout filler disabled.
+- Have no privileged external tools or stored hidden knowledge. Its authorized per-seat game context is supplied only for the current live connection.
 - Remain a single shared Agent. Do not create Agent IDs for individual seats.
 
-`npm run setup:agents` applies both checklists automatically and creates the performer when needed. `/api/health` reads both live configurations instead of treating IDs as proof of readiness; voice mode remains blocked until both pass.
+`npm run setup:agents` applies both checklists automatically and creates the live voice Agent when needed. `/api/health` reads both live configurations instead of treating IDs as proof of readiness; voice mode remains blocked until both pass.
 
 Current ElevenLabs references:
 
 - [Create an Agent](https://elevenlabs.io/docs/eleven-agents/api-reference/agents/create)
-- [Agent WebSocket protocol](https://elevenlabs.io/docs/eleven-agents/api-reference/eleven-agents/websocket)
+- [React SDK and WebRTC sessions](https://elevenlabs.io/docs/eleven-agents/libraries/react)
+- [Conversation tokens](https://elevenlabs.io/docs/api-reference/conversations/get-webrtc-token)
+- [Conversation flow and interruption settings](https://elevenlabs.io/docs/eleven-agents/customization/conversation-flow)
 - [Dynamic variables](https://elevenlabs.io/docs/eleven-agents/customization/personalization/dynamic-variables)
 - [Runtime overrides](https://elevenlabs.io/docs/eleven-agents/customization/personalization/overrides)
 - [Client events](https://elevenlabs.io/docs/eleven-agents/customization/events/client-events)
-- [Streaming text-to-speech](https://elevenlabs.io/docs/api-reference/text-to-speech/stream)
-- [Speech-to-text / Scribe](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
 - [Voice search API](https://elevenlabs.io/docs/api-reference/voices/search)
 
 ## Architecture
@@ -124,20 +132,19 @@ React game table
   ├─ pure Mafia rules + legal-action validation
   ├─ private prompt composer per NPC
   ├─ seeded personality composer + deterministic strategy engine
-  ├─ microphone / typed player dialogue
-  └─ serialized speech playback
+  ├─ deterministic typed dialogue, or live WebRTC microphone audio
+  └─ interruption-aware transcript corrections and automatic seat handoff
              │
              ▼
 Express provider proxy
   ├─ GET  /api/elevenlabs/voices
   ├─ GET  /api/elevenlabs/models
   ├─ POST /api/elevenlabs/agent-turn
-  ├─ POST /api/elevenlabs/perform-turn
-  ├─ POST /api/elevenlabs/transcribe
-  └─ POST /api/elevenlabs/guide-speech
+  ├─ POST /api/elevenlabs/live-session
+  └─ GET/POST /api/elevenlabs/guide-speech
              │
              ▼
-Private orchestrator Agent → shared dynamic voice performer Agent
+Private strategist Agent → shared dynamic live voice Agent over WebRTC
 ```
 
 The game engine—not the language model—owns role assignment, legal targets, night resolution, voting, elimination, and victory. Dialogue is never parsed to infer a structured game action.
@@ -153,7 +160,7 @@ Each NPC prompt contains:
 7. A bounded public transcript with private entries removed
 8. A phase-specific objective and enforced 55-word spoken-output limit
 
-ElevenLabs Agent conversations are one-shot. Every seat uses the same private orchestrator ID and the same performer ID, but receives its own complete strategy prompt, deterministic model assignment, role-safe performance variables, and voice override. This keeps seats isolated, lets authorized state be rebuilt every turn, and avoids Agent Transfer, whose shared history is a poor fit for hidden-role players.
+The strategist conversation is one-shot; the voice conversation is live. Every seat uses the same strategist ID and the same voice Agent ID, but receives its own complete role prompt, deterministic model assignment, personality variables, opening message, and voice override. The browser streams the selected microphone directly to ElevenLabs for that seat, then hands off after a natural silence or an internal 55-second per-seat safety limit. A separate central clock keeps the shared three- or six-minute round budget running across those handoffs. Separate seat sessions keep hidden-role histories isolated without requiring Agent Transfer or per-character dashboard configurations.
 
 ## Deploy on Vercel
 
@@ -161,20 +168,20 @@ This repository deploys as a Vite static site plus explicit Node.js Vercel Funct
 
 1. Push the repository to GitHub, then import it as a Vercel project.
 2. Vercel reads `vercel.json` and runs `npm run build`, publishing `dist/` and the `/api/*` function.
-3. In Vercel Project Settings, set `ELEVENLABS_API_KEY`, `ELEVENLABS_AGENT_ID`, and the performer ID printed by setup as `ELEVENLABS_VOICE_AGENT_ID` for both Preview and Production. Set `ELEVENLABS_GUIDE_VOICE_ID` and `ELEVENLABS_LLM_MODELS` only if you use those overrides.
+3. In Vercel Project Settings, set `ELEVENLABS_API_KEY`, `ELEVENLABS_AGENT_ID`, and the live voice Agent ID printed by setup as `ELEVENLABS_VOICE_AGENT_ID` for both Preview and Production. Set `ELEVENLABS_GUIDE_VOICE_ID` and `ELEVENLABS_LLM_MODELS` only if you use those overrides.
 4. Do not configure `PORT`, copy `.env`, or use a `VITE_` prefix for any ElevenLabs value. Keep the API key server-side.
 5. Run `npm run check:agents` locally after changing either shared Agent template. It validates the required capabilities without exposing credentials to the browser.
 
-The function allows 60 seconds for the longest ElevenLabs calls. Microphone uploads are capped at 4 MB so they stay below Vercel's function request-body limit; keep a recording brief if the game asks you to retry.
+The function allows 60 seconds for the longest strategist call. Live microphone audio travels over WebRTC directly between the browser and ElevenLabs rather than through the Vercel function body.
 
 ## Security notes
 
 - Keep `.env` out of source control; it is already ignored.
 - Use an ElevenLabs key restricted to the required endpoints, with an account credit limit.
 - Keep `ELEVENLABS_API_KEY`, `ELEVENLABS_AGENT_ID`, and `ELEVENLABS_VOICE_AGENT_ID` server-side. None is accepted from or returned to the browser.
-- Signed Agent URLs are minted and consumed internally for one-shot turns. There is no public signed-URL proxy endpoint.
+- Signed URLs for the private strategist are consumed only by the server. The browser receives a short-lived conversation token for the configured live voice Agent; the API key and Agent ID are never returned.
 - Incoming text, route metadata, temperature, dynamic personality fields, and voice IDs are validated before provider calls. Reasoning LLMs come only from the server-discovered catalog or `ELEVENLABS_LLM_MODELS`, never an arbitrary browser value.
-- Agent audio is size-capped, requests time out, and provider errors return controlled responses.
+- Strategist requests time out, live seat sessions have a bounded duration, and provider errors return controlled responses.
 - Vercel serves basic anti-sniffing, framing, referrer, and same-origin microphone headers from `vercel.json`; deploy the API key with an account credit limit and endpoint restrictions.
 - Keep the shared template tool-free unless every runtime personality is meant to inherit the same carefully scoped capability.
 - The redacted prompt studio never renders a live NPC's role or investigation ledger.
@@ -189,13 +196,12 @@ This version is a local, single-player experience. The role state lives in the l
 - `src/domain/prompts.ts` — private role-scoped prompt composition
 - `src/domain/roster.ts` — persona, voice, and strategy defaults
 - `src/App.tsx` — orchestrated turns and complete game flow
-- `src/services/elevenlabs.ts` — orchestrator, performer-audio, transcription, voice-assignment, and guide adapters
-- `src/hooks/useSpeechInput.ts` — permission-aware Web Speech and recorded-audio input
-- `server/app.ts` — reusable Express API: both Agent templates, LLM routing, Agent WebSockets, Scribe, and guide speech
+- `src/services/elevenlabs.ts` — strategist, live-session authorization, voice-assignment, and guide adapters
+- `src/services/liveAgentConversation.ts` — WebRTC microphone streaming, VAD, interruptions, transcript callbacks, and seat handoff
+- `server/app.ts` — reusable Express API: Agent readiness, LLM routing, private strategist WebSockets, live conversation tokens, and guide speech
 - `server/local.ts` — local-only API listener and static `dist/` preview server
-- `api/**/*.ts` — explicit Vercel function entry points for the health, Agent, Scribe, voice-catalog, and TTS routes
+- `api/**/*.ts` — explicit Vercel function entry points for health, strategist, live-session, voice-catalog, and guide routes
 - `vercel.json` — Vite build, function-duration, and security-header configuration
 - `src/domain/agentRouting.test.ts` — deterministic model diversity and temperature checks
 - `src/services/elevenlabs.test.ts` — browser request boundary for shared Agent turns
 - `src/domain/gameEngine.test.ts` — deterministic engine and secrecy checks
-- `src/hooks/useSpeechInput.test.ts` — microphone lifecycle, retry, error, and transcript-segment checks

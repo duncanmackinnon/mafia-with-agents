@@ -28,6 +28,15 @@ describe('guided onboarding copy', () => {
     expect(cue.narration).not.toContain('Sheriff')
   })
 
+  it('explains the larger table with its three-Mafia win condition', () => {
+    const { human } = humanWithRole('villager')
+    const cue = guideCue('game', human, [], 12)
+
+    expect(cue.title).toBe('Find the 3 liars')
+    expect(cue.narration).toContain('Twelve people sit at the table')
+    expect(cue.narration).toContain('three are secretly Mafia')
+  })
+
   it('keeps Mafia partner knowledge inside the private role cue', () => {
     const { human, players } = humanWithRole('mafia')
     const partner = { ...players.find((player) => !player.isHuman)!, role: 'mafia' as const } satisfies Player

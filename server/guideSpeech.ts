@@ -16,6 +16,10 @@ export const guideSpeechRequest = z.object({
   text: z.string().trim().min(1).max(1_200),
 }).strict()
 
+export const guideOpeningRequest = z.object({
+  playerCount: z.enum(['6', '12']).transform((value) => Number(value) as 6 | 12),
+}).strict()
+
 export function resolveGuideVoiceId(configuredVoiceId?: string) {
   const normalized = configuredVoiceId?.trim()
   return normalized && normalized.length <= 128

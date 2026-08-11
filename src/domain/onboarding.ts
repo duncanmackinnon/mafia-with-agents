@@ -1,5 +1,5 @@
-import { ROLE_BRIEFS, ROLE_LABELS } from './roster'
-import type { Player } from './types'
+import { ROLE_BRIEFS, ROLE_LABELS } from './roster.js'
+import type { Player } from './types.js'
 
 export type GuideStep = 'game' | 'role' | 'night' | 'discussion' | 'vote'
 export type GuideTarget = 'table' | 'role' | 'action' | 'composer' | 'players'
@@ -11,6 +11,20 @@ export interface GuideCue {
   narration: string
   target: GuideTarget
   private: boolean
+}
+
+export function gameGuideCue(playerCount = 6): GuideCue {
+  const mafiaCount = playerCount >= 12 ? 3 : 2
+  const playerCountLabel = playerCount >= 12 ? 'Twelve' : 'Six'
+  const mafiaCountLabel = mafiaCount === 3 ? 'three' : 'two'
+  return {
+    eyebrow: 'The Guide · How to play',
+    title: `Find the ${mafiaCount} liars`,
+    body: `${playerCountLabel} people sit at the table. ${mafiaCountLabel[0].toUpperCase()}${mafiaCountLabel.slice(1)} are secretly Mafia. By day, everyone talks and votes. By night, hidden roles act.`,
+    narration: `Welcome to Mafia. ${playerCountLabel} people sit at the table, and ${mafiaCountLabel} are secretly Mafia. During the day, listen, question the group, and vote. At night, hidden roles act. The town wins by finding every Mafia player; the Mafia wins by taking control of the vote.`,
+    target: 'table',
+    private: false,
+  }
 }
 
 function roleNightInstruction(human: Player) {
@@ -46,16 +60,10 @@ export function guideCue(
   step: GuideStep,
   human: Player,
   mafiaPartners: Player[],
+  playerCount = 6,
 ): GuideCue {
   if (step === 'game') {
-    return {
-      eyebrow: 'The Guide · How to play',
-      title: 'Find the two liars',
-      body: 'Six people sit at the table. Two are secretly Mafia. By day, everyone talks and votes. By night, hidden roles act.',
-      narration: 'Welcome to Mafia. Six people sit at the table, and two are secretly Mafia. During the day, listen, question the group, and vote. At night, hidden roles act. The town wins by finding both Mafia; the Mafia wins by taking control of the vote.',
-      target: 'table',
-      private: false,
-    }
+    return gameGuideCue(playerCount)
   }
 
   if (step === 'role') {
@@ -85,9 +93,9 @@ export function guideCue(
   if (step === 'discussion') {
     return {
       eyebrow: 'The Guide · Discussion',
-      title: 'Listen, then make one case',
-      body: 'The table will react to the night first. When the microphone panel opens, question someone, make a read, or pass. Voting starts automatically after your turn.',
-      narration: 'This is the first real discussion. Listen to how people explain the night, then make one clear read or ask one direct question. After your turn and the table’s response, voting will begin automatically.',
+      title: 'Join the live table',
+      body: 'Choose your microphone once, then speak naturally. The Agents listen live, and you can interrupt them just as you would around a real table.',
+      narration: 'This is the first real discussion. Choose your microphone and join the live table once. Speak naturally when you have something to add, and interrupt an Agent if you want to challenge them before they finish.',
       target: 'composer',
       private: false,
     }

@@ -27,4 +27,11 @@ describe('responsive UI contract', () => {
     expect(styles).toContain('min-height: 44px')
     expect(styles).toContain('max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 16px)')
   })
+
+  it('keeps the shared discussion timer central in twelve-player mobile games', () => {
+    expect(styles).toContain('.player-count-12 .table-center:not(.is-discussion-clock)')
+    expect(styles).toContain('.player-count-12 .table-center.is-discussion-clock')
+    expect(styles).toContain('grid-column: 1 / -1')
+    expect(styles).toContain('grid-row: 4')
+  })
 })

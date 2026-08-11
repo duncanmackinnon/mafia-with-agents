@@ -15,7 +15,7 @@ import {
 } from './gameEngine'
 import { PERSONALITY_ARCHETYPES } from './personalities'
 import { buildAgentPrompt } from './prompts'
-import { DEFAULT_PERSONAS } from './roster'
+import { ALL_PERSONAS, DEFAULT_PERSONAS } from './roster'
 import type { GameState, Role } from './types'
 
 function gameAtSeed(seed: number) {
@@ -37,6 +37,24 @@ function gameWithHumanRole(role: Role) {
 }
 
 describe('Mafia game engine', () => {
+  it('deals the balanced 12-player role deck', () => {
+    const game = createGame({
+      userName: 'Test Player',
+      voiceMode: 'silent',
+      pace: 'lively',
+      personas: ALL_PERSONAS,
+      seed: 2112,
+    })
+    const roleCounts = game.players.reduce<Record<Role, number>>((counts, player) => {
+      counts[player.role] += 1
+      return counts
+    }, { mafia: 0, sheriff: 0, doctor: 0, villager: 0 })
+
+    expect(game.players).toHaveLength(12)
+    expect(new Set(game.players.map((player) => player.id)).size).toBe(12)
+    expect(roleCounts).toEqual({ mafia: 3, sheriff: 1, doctor: 1, villager: 7 })
+  })
+
   it('ships a broad library of strategy-complete personality archetypes', () => {
     expect(PERSONALITY_ARCHETYPES.length).toBeGreaterThanOrEqual(16)
     PERSONALITY_ARCHETYPES.forEach((archetype) => {
@@ -95,6 +113,29 @@ describe('Mafia game engine', () => {
     const secondAgent = second.players.find((player) => player.id === firstAgent.id)!
 
     expect(generateAgentStatement(first, firstAgent)).toBe(generateAgentStatement(second, secondAgent))
+  })
+
+  it('opens Day 1 by gathering evidence instead of naming an unsupported suspect', () => {
+    let game: GameState = { ...gameAtSeed(812), phase: 'discussion', round: 1, transcript: [] }
+    const speakers = game.players.filter((player) => !player.isHuman).slice(0, 3)
+
+    for (const speaker of speakers) {
+      const currentSpeaker = game.players.find((player) => player.id === speaker.id)!
+      const line = generateAgentStatement(game, currentSpeaker)
+      const otherNames = game.players
+        .filter((player) => player.id !== currentSpeaker.id)
+        .map((player) => player.name)
+      expect(otherNames.some((name) => line.includes(name))).toBe(false)
+      game = appendTranscript(game, currentSpeaker.name, line, 'speech', currentSpeaker.id)
+    }
+
+    const prompt = buildAgentPrompt(
+      { ...game, transcript: game.transcript.slice(0, 2) },
+      game.players.find((player) => !player.isHuman)!,
+    )
+    expect(prompt).toContain('EVIDENCE GATE')
+    expect(prompt).toContain('Do not name or imply a Mafia suspect yet.')
+    expect(prompt).toContain('A death or survival alone does not implicate a particular living player.')
   })
 
   it('uses numeric social traits to produce different belief updates', () => {
