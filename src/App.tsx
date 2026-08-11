@@ -57,11 +57,12 @@ import type { ElevenLabsVoice, GameState, Persona, Player, Role, VoiceMode } fro
 import { useSpeechInput, type SpeechInputMode, type SpeechInputStatus } from './hooks/useSpeechInput'
 import {
   assignAvailableElevenLabsVoices,
+  getElevenLabsAgentPerformance,
   getElevenLabsVoices,
   getElevenLabsAgentTurn,
   getProviderStatus,
+  playElevenLabsAgentAudio,
   speakGuideLine,
-  speakLine,
   stopSpeaking,
   transcribeWithElevenLabs,
 } from './services/elevenlabs'
@@ -167,7 +168,7 @@ export function App() {
         setAgentCredentialsConfigured(status.agentCredentialsConfigured ?? status.agenticConfigured)
         setAgenticConfigured(status.agenticConfigured)
         setAgenticIssues(status.agenticIssues ?? [])
-        setVoiceMode(status.elevenLabsConfigured ? 'elevenlabs' : 'silent')
+        setVoiceMode(status.agenticConfigured ? 'elevenlabs' : 'silent')
       })
       .catch(() => {
         setProviderConfigured(false)
@@ -234,35 +235,55 @@ export function App() {
         const currentSpeaker = gameRef.current.players.find((player) => player.id === original.id)
         if (!currentSpeaker?.alive) continue
         let line: string
-        if (voiceMode === 'elevenlabs' && agenticConfigured) {
-          try {
-          const turn = await getElevenLabsAgentTurn({
-            systemPrompt: buildAgentPrompt(gameRef.current, currentSpeaker),
-            userText: agentTurnInstruction(gameRef.current, currentSpeaker),
-            route: {
-              gameSeed: gameRef.current.seed,
-              seatId: currentSpeaker.id,
-              seatIds: agentSeats.map((player) => player.id),
-              personalityId: currentSpeaker.personality.id,
-            },
-            temperature: currentSpeaker.agentRuntime.temperature,
-          })
-          line = turn.text
-          if (turn.llmModel && turn.llmModel !== currentSpeaker.agentRuntime.llmModel) {
-            commit((current) => ({
-              ...current,
-              players: current.players.map((player) => player.id === currentSpeaker.id
-                ? { ...player, agentRuntime: { ...player.agentRuntime, llmModel: turn.llmModel } }
-              : player),
-            }))
+        let agentAudio: Awaited<ReturnType<typeof getElevenLabsAgentPerformance>>['audio'] | undefined
+        if (voiceMode === 'elevenlabs') {
+          if (!agenticConfigured) {
+            setNotice('Voice mode needs both the orchestrator and performer Agents. This round was stopped without deterministic substitution.')
+            break
           }
+          try {
+            const turn = await getElevenLabsAgentTurn({
+              systemPrompt: buildAgentPrompt(gameRef.current, currentSpeaker),
+              userText: agentTurnInstruction(gameRef.current, currentSpeaker),
+              route: {
+                gameSeed: gameRef.current.seed,
+                seatId: currentSpeaker.id,
+                seatIds: agentSeats.map((player) => player.id),
+                personalityId: currentSpeaker.personality.id,
+              },
+              temperature: currentSpeaker.agentRuntime.temperature,
+            })
+            line = turn.text
+            if (turn.llmModel && turn.llmModel !== currentSpeaker.agentRuntime.llmModel) {
+              commit((current) => ({
+                ...current,
+                players: current.players.map((player) => player.id === currentSpeaker.id
+                  ? { ...player, agentRuntime: { ...player.agentRuntime, llmModel: turn.llmModel } }
+                  : player),
+              }))
+            }
+
+            if (!muted) {
+              const performance = await getElevenLabsAgentPerformance({
+                draft: line,
+                voiceId: currentSpeaker.voice.voiceId,
+                seat: {
+                  name: currentSpeaker.name,
+                  personality: `${currentSpeaker.personality.label}. ${currentSpeaker.personality.summary} ${currentSpeaker.personality.socialTactic}`,
+                  speakingStyle: currentSpeaker.personality.speakingStyle,
+                  voiceSignature: currentSpeaker.personality.signature,
+                },
+              })
+              line = performance.text
+              agentAudio = performance.audio
+            }
           } catch (error) {
             const detail = error instanceof Error ? error.message : 'Unknown Agent error.'
-            setNotice(`${currentSpeaker.name}'s live Agent failed: ${detail}`)
+            setNotice(`${currentSpeaker.name}'s live Agent pipeline failed: ${detail}`)
             commit((current) => appendTranscript(
               current,
               'System',
-              `${currentSpeaker.name}'s live Agent turn failed (${detail.slice(0, 280)}). The rest of this round was stopped; no deterministic dialogue was substituted.`,
+              `${currentSpeaker.name}'s live Agent pipeline failed (${detail.slice(0, 280)}). The rest of this round was stopped; no deterministic dialogue or standalone TTS was substituted.`,
               'system',
             ))
             break
@@ -273,10 +294,10 @@ export function App() {
         commit((current) => ({ ...current, activeSpeakerId: currentSpeaker.id }))
         await delay(pace === 'lively' ? 180 : 320)
         commit((current) => appendTranscript(current, currentSpeaker.name, line, 'speech', currentSpeaker.id))
-        if (!muted) {
-          const result = await speakLine(line, currentSpeaker.voice, voiceMode)
+        if (!muted && agentAudio) {
+          const result = await playElevenLabsAgentAudio(agentAudio)
           if (result.error) {
-            setNotice(`${currentSpeaker.name}'s ElevenLabs voice was unavailable, so the line was left silent. ${result.error}`)
+            setNotice(`${currentSpeaker.name}'s Agent-native voice could not be played, so the line was left silent. ${result.error}`)
           }
           if (!result.played) await delay(pace === 'lively' ? 320 : 560)
         } else {
@@ -965,7 +986,7 @@ function VoiceSettings({
         <header><div><span>Voice &amp; prompt studio</span><h2 id="settings-title">Seat configuration</h2></div><button className="icon-button" type="button" autoFocus onClick={onClose} aria-label="Close settings"><X size={19} /></button></header>
         <div className="settings-mode">
           <button type="button" className={voiceMode === 'silent' ? 'is-selected' : ''} onClick={() => onVoiceModeChange('silent')}><Bot size={16} /> Text only</button>
-          <button type="button" className={voiceMode === 'elevenlabs' ? 'is-selected' : ''} onClick={() => onVoiceModeChange('elevenlabs')} disabled={!configured}><AudioLines size={16} /> ElevenLabs</button>
+          <button type="button" className={voiceMode === 'elevenlabs' ? 'is-selected' : ''} onClick={() => onVoiceModeChange('elevenlabs')} disabled={!agenticConfigured}><AudioLines size={16} /> ElevenLabs</button>
         </div>
         <div className="settings-body">
           <nav aria-label="Agent seats">{personas.map((persona) => {
@@ -997,7 +1018,6 @@ function VoiceSettings({
             )}
             <div className="settings-fields">
               <label><span>ElevenLabs voice</span><select value={selectedPersona.voice.voiceId} disabled={!configured} onChange={(event) => { const voice = voices.find((item) => item.voice_id === event.target.value); onPersonaChange(selectedId, { ...selectedPersona, voice: { ...selectedPersona.voice, voiceId: event.target.value, voiceName: voice?.name ?? 'ElevenLabs voice' } }) }}><option value="">Choose a voice</option>{voices.map((voice) => <option key={voice.voice_id} value={voice.voice_id}>{voice.name}</option>)}</select></label>
-              <label><span>Speech model</span><select value={selectedPersona.voice.ttsModelId} onChange={(event) => onPersonaChange(selectedId, { ...selectedPersona, voice: { ...selectedPersona.voice, ttsModelId: event.target.value } })}><option value="eleven_flash_v2_5">Flash v2.5</option><option value="eleven_multilingual_v2">Multilingual v2</option><option value="eleven_v3">Eleven v3</option></select></label>
             </div>
             <div className="prompt-preview-heading"><span>Redacted prompt preview</span><button type="button" onClick={() => void copyPrompt()}><Copy size={13} /> Copy</button></div>
             <pre className="prompt-preview">{promptPreview}</pre>

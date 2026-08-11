@@ -35,12 +35,6 @@ interface SetupScreenProps {
   onStart: () => void
 }
 
-const SPEECH_MODELS = [
-  { id: 'eleven_flash_v2_5', label: 'Flash v2.5', note: 'Fastest turns' },
-  { id: 'eleven_multilingual_v2', label: 'Multilingual v2', note: 'Balanced quality' },
-  { id: 'eleven_v3', label: 'Eleven v3', note: 'Most expressive' },
-]
-
 export function SetupScreen({
   userName,
   onUserNameChange,
@@ -63,9 +57,7 @@ export function SetupScreen({
 }: SetupScreenProps) {
   const missingVoiceCount = personas.filter((persona) => !persona.voice.voiceId).length
   const waitingForVoices = voiceMode === 'elevenlabs' && (loadingVoices || missingVoiceCount > 0)
-  const waitingForAgentRepair = voiceMode === 'elevenlabs'
-    && agentCredentialsConfigured
-    && !agenticConfigured
+  const waitingForAgentRepair = voiceMode === 'elevenlabs' && !agenticConfigured
 
   return (
     <div className="setup-shell">
@@ -75,11 +67,11 @@ export function SetupScreen({
           <MoonStar size={20} strokeWidth={1.7} />
           <span className="brand-name">Mafia</span>
         </div>
-        <div className={`provider-status ${agenticConfigured || (configured && !agentCredentialsConfigured) ? 'is-live' : ''}`}>
+        <div className={`provider-status ${agenticConfigured ? 'is-live' : ''}`}>
           <span className="status-light" aria-hidden="true" />
           {agenticConfigured
             ? 'The town is awake'
-            : waitingForAgentRepair
+            : agentCredentialsConfigured
               ? 'Putting out chairs'
               : configured
                 ? 'Voices are ready'
@@ -150,12 +142,12 @@ export function SetupScreen({
                 className={`choice-button ${voiceMode === 'elevenlabs' ? 'is-selected' : ''}`}
                 type="button"
                 aria-pressed={voiceMode === 'elevenlabs'}
-                disabled={!configured}
-                title={configured ? 'Use assigned ElevenLabs voices' : 'Add ELEVENLABS_API_KEY to enable'}
+                disabled={!agenticConfigured}
+                title={agenticConfigured ? 'Use both shared ElevenLabs Agents' : agenticIssues.join(' ') || 'Configure both shared ElevenLabs Agents to enable'}
                 onClick={() => onVoiceModeChange('elevenlabs')}
               >
                 <Headphones size={18} />
-                <span><strong>Let them talk</strong><small>{agenticConfigured ? 'A lively table of voices' : configured ? 'Voices switched on' : 'Voices need a key'}</small></span>
+                <span><strong>Let them talk</strong><small>{agenticConfigured ? 'Two shared Agents, five personalities' : configured ? 'Voice Agents need setup' : 'Voices need a key'}</small></span>
               </button>
             </div>
           </fieldset>
@@ -211,8 +203,8 @@ export function SetupScreen({
               {configured && !agenticConfigured && (
                 <p className="inline-note">
                   {agentCredentialsConfigured
-                    ? `The shared Agent is not ready: ${agenticIssues.join(' ') || 'its override permissions could not be verified.'} Run npm run setup:agent, then restart this server.`
-                    : <>Add one shared <code>ELEVENLABS_AGENT_ID</code> to enable generated personalities and automatic reasoning-model routing. No per-seat Agent setup is needed.</>}
+                    ? `One or both shared Agents are not ready: ${agenticIssues.join(' ') || 'their permissions could not be verified.'} Run npm run setup:agents, then restart this server.`
+                    : <>Add the shared orchestrator <code>ELEVENLABS_AGENT_ID</code> and performer <code>ELEVENLABS_VOICE_AGENT_ID</code>. The performer receives every seat personality dynamically, so no per-seat Agent setup is needed.</>}
                 </p>
               )}
               {personas.map((persona) => (
@@ -238,23 +230,14 @@ export function SetupScreen({
                       {voices.map((voice) => <option key={voice.voice_id} value={voice.voice_id}>{voice.name}</option>)}
                     </select>
                   </label>
-                  <label>
-                    <span>Speech model</span>
-                    <select
-                      value={persona.voice.ttsModelId}
-                      onChange={(event) => onPersonaChange(persona.id, { ...persona, voice: { ...persona.voice, ttsModelId: event.target.value } })}
-                    >
-                      {SPEECH_MODELS.map((model) => <option key={model.id} value={model.id}>{model.label} · {model.note}</option>)}
-                    </select>
-                  </label>
                 </div>
               ))}
               <p className="voice-lab-footnote">
                 {agenticConfigured
-                  ? 'One shared Agent template powers every seat. Distinct ElevenLabs voices are assigned automatically and remain editable here.'
+                  ? 'The private orchestrator plans each turn; one shared performer Agent receives the seat personality and voice dynamically. Distinct voices remain editable here.'
                   : agentCredentialsConfigured
-                    ? 'The shared Agent was found, but its required prompt and model-routing permissions are not ready yet.'
-                    : 'The credential-free demo keeps decisions and dialogue local and text-only. ElevenLabs voices can be used independently of the shared Agent.'}
+                    ? 'Both Agent IDs were found, but one of their required capabilities is not ready yet.'
+                    : 'The credential-free demo keeps decisions and dialogue local and text-only.'}
               </p>
             </div>
           </details>
@@ -270,7 +253,7 @@ export function SetupScreen({
           </button>
           <p className="start-note">
             {waitingForAgentRepair
-              ? 'Repair the shared Agent configuration before entering the agentic room.'
+              ? 'Configure both shared Agents before entering the voice room.'
               : waitingForVoices
                 ? loadingVoices
                   ? 'Loading and assigning ElevenLabs voices…'

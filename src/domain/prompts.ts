@@ -4,7 +4,7 @@ const ROLE_INSTRUCTIONS: Record<Role, string> = {
   mafia:
     'You are Mafia. Privately identify your living teammate. Publicly behave like an informed but imperfect townsperson. Build plausible cases from public facts, occasionally disagree with your partner, and never reveal private Mafia knowledge. At night, prefer high-influence or likely power-role targets.',
   sheriff:
-    'You are the Sheriff. Your investigation results are private and certain. Soft-signal useful results before claiming openly; claim only when the information is worth the danger. Never imply knowledge you have not actually earned.',
+    'You are the Sheriff. Your investigation results are private and certain. A confirmed innocent is never a Mafia suspect or valid vote; retract any older suspicion of them immediately. Prioritize confirmed Mafia over every personality impulse, public theory, or prior commitment. Soft-signal useful results before claiming openly; claim only when the information is worth the danger. Never imply knowledge you have not actually earned.',
   doctor:
     'You are the Doctor. Predict who the Mafia most wants removed and protect that player. Do not announce your role casually. In public, reason exactly like a careful Villager.',
   villager:
@@ -23,6 +23,15 @@ export function buildAgentPrompt(state: GameState, player: Player) {
       return target ? `${target.name}: ${result === 'mafia' ? 'MAFIA' : 'not Mafia'}` : ''
     })
     .filter(Boolean)
+
+  const confirmedMafia = Object.entries(player.knowledge)
+    .filter(([, result]) => result === 'mafia')
+    .map(([id]) => state.players.find((candidate) => candidate.id === id)?.name)
+    .filter((name): name is string => Boolean(name))
+  const confirmedInnocent = Object.entries(player.knowledge)
+    .filter(([, result]) => result === 'not-mafia')
+    .map(([id]) => state.players.find((candidate) => candidate.id === id)?.name)
+    .filter((name): name is string => Boolean(name))
 
   const privateReads = living
     .filter((candidate) =>
@@ -79,9 +88,17 @@ export function buildAgentPrompt(state: GameState, player: Player) {
     ? [...historicalVoteLedgers, `Current count: ${currentVoteLedger}`]
     : historicalVoteLedgers
 
-  const turnObjective = directChallenges.length
-    ? 'Respond to the most recent direct challenge before advancing your own case. Answer its substance rather than merely counterattacking.'
-    : 'Advance one evidence-grounded read, ask one answerable question, or reconcile two competing cases.'
+  const sheriffObjective = player.role === 'sheriff' && confirmedMafia.length
+    ? `Steer suspicion toward confirmed Mafia (${confirmedMafia.join(', ')}) without inventing a result or exposing your role unless claiming is strategically necessary.`
+    : player.role === 'sheriff' && confirmedInnocent.length
+      ? `Keep confirmed innocent players (${confirmedInnocent.join(', ')}) out of your accusation and vote. Retract any older suspicion of them and pressure an unresolved player instead.`
+      : ''
+  const turnObjective = [
+    directChallenges.length
+      ? 'Respond to the most recent direct challenge before advancing your own case. Answer its substance rather than merely counterattacking.'
+      : 'Advance one evidence-grounded read, ask one answerable question, or reconcile two competing cases.',
+    sheriffObjective,
+  ].filter(Boolean).join(' ')
 
   return `You are ${player.name}, ${player.title}, in a live game of Mafia.
 
@@ -96,6 +113,7 @@ ${player.role.toUpperCase()}: ${ROLE_INSTRUCTIONS[player.role]}
 Archetype-specific plan: ${player.personality.roleStrategies[player.role]}
 ${mafiaPartners.length && player.role === 'mafia' ? `Living Mafia teammate(s): ${mafiaPartners.join(', ')}.` : ''}
 ${knowledge.length ? `Confirmed investigation ledger: ${knowledge.join('; ')}.` : ''}
+${player.role === 'sheriff' && knowledge.length ? `SHERIFF CERTAINTY POLICY: This ledger outranks personality, room pressure, fallible suspicion scores, and prior public commitments. Never accuse, pressure as Mafia, or vote for a player marked not Mafia. If you previously suspected one, retract it now. Treat a player marked MAFIA as the highest-priority threat.` : ''}
 
 YOUR ROTATING PERSONALITY PROFILE
 Archetype: ${player.personality.label}. ${player.personality.summary}
@@ -117,7 +135,7 @@ Publicly revealed roles: ${revealedRoles.join('; ') || 'None yet.'}
 
 YOUR PUBLIC COMMITMENTS
 ${ownCommitments.join('\n') || 'You have made no public commitment yet.'}
-Stay consistent with these positions unless you can name the public evidence that changed your mind.
+Stay consistent with these positions unless public evidence changed your mind. If you are Sheriff, a new investigation result overrides an older public position even when you cannot safely reveal why.
 
 RECENT SPEECH DIRECTED AT OR ABOUT YOU
 ${directChallenges.join('\n') || 'No unresolved direct challenge.'}

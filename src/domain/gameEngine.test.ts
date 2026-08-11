@@ -273,6 +273,11 @@ describe('Mafia game engine', () => {
 
     expect(generateAgentStatement(prepared, updatedSheriff)).not.toContain(confirmedInnocent.name)
     expect(sheriffVote?.targetId).not.toBe(confirmedInnocent.id)
+
+    const prompt = buildAgentPrompt(prepared, updatedSheriff)
+    expect(prompt).toContain(`${confirmedInnocent.name}: not Mafia`)
+    expect(prompt).toContain('Never accuse, pressure as Mafia, or vote for a player marked not Mafia.')
+    expect(prompt).toContain('a new investigation result overrides an older public position')
   })
 
   it('never accepts a living Mafia partner as the human Mafia kill target', () => {

@@ -1,12 +1,16 @@
-import type { ElevenLabsVoice, Persona, VoiceConfig, VoiceMode } from '../domain/types'
+import type { ElevenLabsVoice, Persona, VoiceMode } from '../domain/types'
 
 export interface ProviderStatus {
   ok: boolean
   provider: 'demo' | 'elevenlabs'
   elevenLabsConfigured: boolean
-  /** True when an Agent ID is present, even if its remote permissions are not ready. */
+  /** True when both shared Agent IDs are present. */
   agentCredentialsConfigured: boolean
-  /** True only after the remote shared Agent passes the server-side readiness check. */
+  orchestratorCredentialsConfigured: boolean
+  voiceAgentCredentialsConfigured: boolean
+  orchestratorReady: boolean
+  voiceAgentReady: boolean
+  /** True only after both remote shared Agents pass their readiness checks. */
   agenticConfigured: boolean
   agenticIssues: string[]
 }
@@ -91,6 +95,50 @@ export async function getElevenLabsAgentTurn({
   }
 }
 
+export interface ElevenLabsAgentAudio {
+  base64: string
+  mimeType: 'audio/wav' | 'audio/mpeg'
+}
+
+export async function getElevenLabsAgentPerformance({
+  draft,
+  voiceId,
+  seat,
+}: {
+  draft: string
+  voiceId: string
+  seat: {
+    name: string
+    personality: string
+    speakingStyle: string
+    voiceSignature: string
+  }
+}) {
+  const response = await fetch('/api/elevenlabs/perform-turn', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ draft, voiceId, seat }),
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    const detail = typeof body.detail === 'string' && body.detail.trim()
+      ? ` ${body.detail.trim()}`
+      : ''
+    throw new Error(`${body.error || 'ElevenLabs performer Agent turn failed.'}${detail}`)
+  }
+  const body = await response.json()
+  if (!body.text || !body.audio?.base64 || !body.audio?.mimeType) {
+    throw new Error('The ElevenLabs performer Agent returned an incomplete turn.')
+  }
+  return {
+    text: String(body.text),
+    audio: {
+      base64: String(body.audio.base64),
+      mimeType: String(body.audio.mimeType) as ElevenLabsAgentAudio['mimeType'],
+    },
+  }
+}
+
 export interface ElevenLabsTranscription {
   text: string
   languageCode?: string
@@ -160,16 +208,6 @@ async function playSpeechResponse(response: Response) {
   }
 }
 
-async function speakWithElevenLabs(text: string, config: VoiceConfig) {
-  if (!config.voiceId) throw new Error('No ElevenLabs voice is assigned to this character.')
-  const response = await fetch('/api/elevenlabs/speech', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ text, voiceId: config.voiceId, modelId: config.ttsModelId }),
-  })
-  await playSpeechResponse(response)
-}
-
 async function speakGuideWithElevenLabs(text: string) {
   const response = await fetch('/api/elevenlabs/guide-speech', {
     method: 'POST',
@@ -179,23 +217,20 @@ async function speakGuideWithElevenLabs(text: string) {
   await playSpeechResponse(response)
 }
 
-export async function speakLine(
-  text: string,
-  config: VoiceConfig,
-  mode: VoiceMode,
-) {
-  if (mode === 'silent') {
-    return { played: false, source: 'silent' as const }
-  }
-
+export async function playElevenLabsAgentAudio(audio: ElevenLabsAgentAudio) {
   try {
-    await speakWithElevenLabs(text, config)
+    const binary = window.atob(audio.base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index)
+    }
+    await playSpeechResponse(new Response(new Blob([bytes], { type: audio.mimeType })))
     return { played: true, source: 'elevenlabs' as const }
   } catch (error) {
     return {
       played: false,
       source: 'silent' as const,
-      error: error instanceof Error ? error.message : 'ElevenLabs speech failed.',
+      error: error instanceof Error ? error.message : 'ElevenLabs Agent audio failed.',
     }
   }
 }

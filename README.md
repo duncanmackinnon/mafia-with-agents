@@ -1,6 +1,6 @@
 # Mafia — Voice Game
 
-A complete, voice-first game of Mafia for one human and five distinct AI characters. The game is fully playable without credentials, then upgrades to five isolated live-agent conversations through one shared ElevenLabs Agent template, automatically routed reasoning LLMs, and ElevenLabs speech when configured.
+A complete, voice-first game of Mafia for one human and five distinct AI characters. The game is fully playable without credentials, then upgrades to a two-Agent ElevenLabs pipeline: one private shared orchestrator plans each turn and one shared voice performer receives the current seat's personality and voice dynamically.
 
 ## What is included
 
@@ -15,8 +15,8 @@ A complete, voice-first game of Mafia for one human and five distinct AI charact
 - Ordered voice queue so characters never talk over one another
 - A silent deterministic text demo plus direct-from-click Web Speech recognition for microphone input
 - Actionable microphone permission/device errors plus a MediaRecorder → ElevenLabs Scribe fallback when configured
-- Optional text-only ElevenLabs Agent turns using one shared template, app-generated private prompts, and provider-diverse LLM routing
-- Separate per-character TTS voices and speech models, applied after the reasoning turn
+- Optional private ElevenLabs orchestrator turns using one shared template, app-generated role prompts, and provider-diverse LLM routing with a quality floor
+- Agent-native NPC audio from one shared performer Agent, with dynamic personality variables and per-turn voice overrides instead of standalone TTS
 - Secure Node proxy: the ElevenLabs API key is never placed in a `VITE_` variable or sent to the browser
 - Responsive lobby, round table, transcript, voting, private role panel, and redacted prompt studio
 
@@ -37,23 +37,23 @@ Other commands:
 npm test          # rules, win conditions, voting, and prompt-secrecy tests
 npm run build     # type-check and build the production client
 npm start         # locally serve the API and an existing dist/ build on port 8787
-npm run check:agent  # verify the live shared Agent permissions
-npm run setup:agent  # safely configure the shared Agent permissions/events
+npm run check:agents  # verify both shared Agent templates
+npm run setup:agents  # configure both; creates the performer when it is missing
 ```
 
 ## Enable ElevenLabs
 
 1. Copy `.env.example` to `.env`.
-2. Set `ELEVENLABS_API_KEY` and one shared `ELEVENLABS_AGENT_ID` in `.env`.
-3. Run `npm run setup:agent`. It preserves the Agent's existing configuration while enabling the minimum runtime overrides and text response events Mafia needs.
-4. Run `npm run check:agent`, then restart `npm run dev`.
-5. Open **Voice studio** in the lobby to inspect or change the automatically assigned character voices and speech models.
+2. Set `ELEVENLABS_API_KEY` and the existing private orchestrator's `ELEVENLABS_AGENT_ID` in `.env`.
+3. Run `npm run setup:agents`. It configures the orchestrator and, when `ELEVENLABS_VOICE_AGENT_ID` is blank, creates one shared performer Agent and saves its ID to `.env`.
+4. Run `npm run check:agents`, then restart `npm run dev`.
+5. Open **Voice studio** in the lobby to inspect or change the automatically assigned character voices.
 
-There are no per-seat Agent IDs. Mafia rebuilds each NPC's authorized role, beliefs, negotiation strategy, personality, and public context in the app, then sends that private system prompt through a new one-shot conversation with the shared template.
+There are no per-seat Agent IDs. Mafia rebuilds each NPC's authorized role, beliefs, negotiation strategy, personality, and public context in the app, then sends that private system prompt through a one-shot conversation with the orchestrator. The approved strategic draft is passed to a separate performer Agent with `seat_name`, `personality`, `speaking_style`, and `voice_signature` dynamic variables plus the seat's `voice_id` override. The performer never receives hidden role state or the Sheriff's private ledger.
 
-Reasoning LLMs are also automatic. By default, the server discovers the workspace's active catalog from `/v1/convai/llm/list`, removes deprecated entries, and builds a latency-conscious, provider-diverse deck. Set the optional comma-separated `ELEVENLABS_LLM_MODELS` variable to use a specific global cost/latency allowlist instead. The game seed and seat position deterministically assign that deck, so no personality needs separate ElevenLabs configuration.
+Reasoning LLMs are also automatic. By default, the server discovers the workspace's active catalog from `/v1/convai/llm/list`, removes deprecated entries, excludes lite, nano, mini, Haiku, Qwen, and similar weak models whenever at least two strong providers are available, then builds a provider-diverse live-turn deck. Set the optional comma-separated `ELEVENLABS_LLM_MODELS` variable to use a specific global allowlist instead. The game seed and stable seat deterministically assign that deck, so no personality needs separate ElevenLabs configuration.
 
-The reasoning LLM and the speech model are separate choices: the routed LLM writes the turn, while `eleven_flash_v2_5`, `eleven_multilingual_v2`, or `eleven_v3` voices the accepted line. Distinct workspace voices are assigned automatically and can be changed in Voice studio. In Agentic mode, failed reasoning skips and reports the turn instead of substituting deterministic dialogue. If ElevenLabs TTS fails, the line stays silent and reports the error rather than falling back to robotic browser speech.
+The routed orchestrator LLM owns game reasoning; the performer owns delivery. Distinct workspace voices are assigned automatically and can be changed in Voice studio, but there is no separate NPC speech-model selector or `/api/elevenlabs/speech` fallback. In voice mode, a failure in either Agent stops and reports the round instead of substituting deterministic dialogue or robotic browser speech.
 
 The onboarding guide uses one server-owned ElevenLabs voice that is reserved from the player cast. It explains the rules first, reveals the human role privately second, and coaches the first night, discussion, and vote with visual coach marks. The sequence advances on its own; only real choices such as selecting a target, speaking, or voting require input. It defaults to the neutral River voice; set the optional `ELEVENLABS_GUIDE_VOICE_ID` variable to choose another workspace voice without exposing that choice to the browser.
 
@@ -85,7 +85,7 @@ The lobby, game table, transcript, onboarding guide, action dock, and voice sett
 
 ### ElevenLabs Agent checklist
 
-Create one neutral Agent template and place its ID in the server-side `ELEVENLABS_AGENT_ID` variable. Mafia supplies every seat's identity and strategy at runtime. In that template's Security settings:
+The private orchestrator uses `ELEVENLABS_AGENT_ID`. In that template's Security settings:
 
 - Enable the **System prompt** override.
 - Enable the **LLM** override.
@@ -93,21 +93,29 @@ Create one neutral Agent template and place its ID in the server-side `ELEVENLAB
 - Add `agent_response`, `agent_chat_response_part`, and `agent_response_complete` to client events.
 - Prefer no unsolicited first message for the one-turn adapter.
 - Keep the template neutral and free of privileged tools or knowledge bases; all game-specific behavior comes from the private runtime prompt.
-- Do not create or paste Agent IDs for individual seats. Mafia selects each reasoning model from the server-controlled pool.
+- Keep this Agent text-only. It never produces player audio.
 
-`npm run setup:agent` applies this checklist automatically. `/api/health` also reads the live Agent configuration instead of treating the presence of an Agent ID as proof of readiness; a broken shared Agent is shown and blocked in the lobby rather than silently falling back to deterministic dialogue.
+The shared performer uses `ELEVENLABS_VOICE_AGENT_ID`. It must:
+
+- Run with text-only mode disabled.
+- Include the `seat_name`, `personality`, `speaking_style`, and `voice_signature` variables in its system prompt.
+- Allow the **Voice ID** override.
+- Emit `audio`, a text response event, and `agent_response_complete` client events.
+- Have no privileged game tools or hidden knowledge. It sees only the orchestrator-approved draft and role-safe delivery variables.
+- Remain a single shared Agent. Do not create Agent IDs for individual seats.
+
+`npm run setup:agents` applies both checklists automatically and creates the performer when needed. `/api/health` reads both live configurations instead of treating IDs as proof of readiness; voice mode remains blocked until both pass.
 
 Current ElevenLabs references:
 
 - [Create an Agent](https://elevenlabs.io/docs/eleven-agents/api-reference/agents/create)
 - [Agent WebSocket protocol](https://elevenlabs.io/docs/eleven-agents/api-reference/eleven-agents/websocket)
+- [Dynamic variables](https://elevenlabs.io/docs/eleven-agents/customization/personalization/dynamic-variables)
 - [Runtime overrides](https://elevenlabs.io/docs/eleven-agents/customization/personalization/overrides)
 - [Client events](https://elevenlabs.io/docs/eleven-agents/customization/events/client-events)
 - [Streaming text-to-speech](https://elevenlabs.io/docs/api-reference/text-to-speech/stream)
 - [Speech-to-text / Scribe](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
 - [Voice search API](https://elevenlabs.io/docs/api-reference/voices/search)
-
-`eleven_flash_v2_5` is the default TTS speech model because it keeps spoken turns responsive. `eleven_multilingual_v2` and `eleven_v3` remain available in the studio for quality or dramatic narration. These are not the reasoning LLMs returned by `/v1/convai/llm/list`.
 
 ## Architecture
 
@@ -124,12 +132,12 @@ Express provider proxy
   ├─ GET  /api/elevenlabs/voices
   ├─ GET  /api/elevenlabs/models
   ├─ POST /api/elevenlabs/agent-turn
+  ├─ POST /api/elevenlabs/perform-turn
   ├─ POST /api/elevenlabs/transcribe
-  ├─ POST /api/elevenlabs/guide-speech
-  └─ POST /api/elevenlabs/speech
+  └─ POST /api/elevenlabs/guide-speech
              │
              ▼
-Shared ElevenLabs Agent template + routed reasoning LLMs + TTS
+Private orchestrator Agent → shared dynamic voice performer Agent
 ```
 
 The game engine—not the language model—owns role assignment, legal targets, night resolution, voting, elimination, and victory. Dialogue is never parsed to infer a structured game action.
@@ -145,7 +153,7 @@ Each NPC prompt contains:
 7. A bounded public transcript with private entries removed
 8. A phase-specific objective and enforced 55-word spoken-output limit
 
-ElevenLabs Agent conversations are one-shot and text-only. Every seat uses the same server-owned template ID, but receives its own complete prompt and deterministic model assignment. This keeps seats isolated, lets the current authorized state be rebuilt every turn, and avoids Agent Transfer, whose shared conversation history is a poor fit for hidden-role players.
+ElevenLabs Agent conversations are one-shot. Every seat uses the same private orchestrator ID and the same performer ID, but receives its own complete strategy prompt, deterministic model assignment, role-safe performance variables, and voice override. This keeps seats isolated, lets authorized state be rebuilt every turn, and avoids Agent Transfer, whose shared history is a poor fit for hidden-role players.
 
 ## Deploy on Vercel
 
@@ -153,9 +161,9 @@ This repository deploys as a Vite static site plus explicit Node.js Vercel Funct
 
 1. Push the repository to GitHub, then import it as a Vercel project.
 2. Vercel reads `vercel.json` and runs `npm run build`, publishing `dist/` and the `/api/*` function.
-3. In Vercel Project Settings, set `ELEVENLABS_API_KEY` and `ELEVENLABS_AGENT_ID` for both Preview and Production. Set `ELEVENLABS_GUIDE_VOICE_ID` and `ELEVENLABS_LLM_MODELS` only if you use those overrides.
+3. In Vercel Project Settings, set `ELEVENLABS_API_KEY`, `ELEVENLABS_AGENT_ID`, and the performer ID printed by setup as `ELEVENLABS_VOICE_AGENT_ID` for both Preview and Production. Set `ELEVENLABS_GUIDE_VOICE_ID` and `ELEVENLABS_LLM_MODELS` only if you use those overrides.
 4. Do not configure `PORT`, copy `.env`, or use a `VITE_` prefix for any ElevenLabs value. Keep the API key server-side.
-5. Run `npm run check:agent` locally after changing the shared Agent template. It validates the required template capabilities without exposing credentials to the browser.
+5. Run `npm run check:agents` locally after changing either shared Agent template. It validates the required capabilities without exposing credentials to the browser.
 
 The function allows 60 seconds for the longest ElevenLabs calls. Microphone uploads are capped at 4 MB so they stay below Vercel's function request-body limit; keep a recording brief if the game asks you to retry.
 
@@ -163,10 +171,10 @@ The function allows 60 seconds for the longest ElevenLabs calls. Microphone uplo
 
 - Keep `.env` out of source control; it is already ignored.
 - Use an ElevenLabs key restricted to the required endpoints, with an account credit limit.
-- Keep both `ELEVENLABS_API_KEY` and the shared `ELEVENLABS_AGENT_ID` server-side. Neither is accepted from or returned to the browser.
+- Keep `ELEVENLABS_API_KEY`, `ELEVENLABS_AGENT_ID`, and `ELEVENLABS_VOICE_AGENT_ID` server-side. None is accepted from or returned to the browser.
 - Signed Agent URLs are minted and consumed internally for one-shot turns. There is no public signed-URL proxy endpoint.
-- Incoming text, route metadata, temperature, voice IDs, and TTS model IDs are validated before provider calls. Reasoning LLMs come only from the server-discovered catalog or `ELEVENLABS_LLM_MODELS`, never an arbitrary browser value.
-- TTS text is capped, requests time out, and provider errors return controlled responses.
+- Incoming text, route metadata, temperature, dynamic personality fields, and voice IDs are validated before provider calls. Reasoning LLMs come only from the server-discovered catalog or `ELEVENLABS_LLM_MODELS`, never an arbitrary browser value.
+- Agent audio is size-capped, requests time out, and provider errors return controlled responses.
 - Vercel serves basic anti-sniffing, framing, referrer, and same-origin microphone headers from `vercel.json`; deploy the API key with an account credit limit and endpoint restrictions.
 - Keep the shared template tool-free unless every runtime personality is meant to inherit the same carefully scoped capability.
 - The redacted prompt studio never renders a live NPC's role or investigation ledger.
@@ -181,9 +189,9 @@ This version is a local, single-player experience. The role state lives in the l
 - `src/domain/prompts.ts` — private role-scoped prompt composition
 - `src/domain/roster.ts` — persona, voice, and strategy defaults
 - `src/App.tsx` — orchestrated turns and complete game flow
-- `src/services/elevenlabs.ts` — live Agent, transcription, voice-assignment, and TTS adapters
+- `src/services/elevenlabs.ts` — orchestrator, performer-audio, transcription, voice-assignment, and guide adapters
 - `src/hooks/useSpeechInput.ts` — permission-aware Web Speech and recorded-audio input
-- `server/app.ts` — reusable Express API: Agent template, LLM catalog/routing boundary, Agent WebSocket, Scribe, and TTS proxies
+- `server/app.ts` — reusable Express API: both Agent templates, LLM routing, Agent WebSockets, Scribe, and guide speech
 - `server/local.ts` — local-only API listener and static `dist/` preview server
 - `api/**/*.ts` — explicit Vercel function entry points for the health, Agent, Scribe, voice-catalog, and TTS routes
 - `vercel.json` — Vite build, function-duration, and security-header configuration

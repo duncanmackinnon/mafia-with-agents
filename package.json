@@ -10,8 +10,10 @@
     "dev": "concurrently -k -n web,api -c cyan,magenta \"vite --host 127.0.0.1\" \"tsx watch server/local.ts\"",
     "build": "tsc --noEmit && vite build",
     "start": "tsx server/local.ts",
-    "setup:agent": "node scripts/configure-elevenlabs-agent.mjs",
-    "check:agent": "node scripts/configure-elevenlabs-agent.mjs --check",
+    "setup:agents": "node scripts/configure-elevenlabs-agent.mjs",
+    "check:agents": "node scripts/configure-elevenlabs-agent.mjs --check",
+    "setup:agent": "npm run setup:agents",
+    "check:agent": "npm run check:agents",
     "test": "vitest run",
     "test:watch": "vitest"
   },

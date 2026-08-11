@@ -16,8 +16,6 @@ export type VoiceMode = 'silent' | 'elevenlabs'
 export interface VoiceConfig {
   voiceId: string
   voiceName: string
-  /** ElevenLabs speech model; this is separate from the agent's reasoning LLM. */
-  ttsModelId: string
   browserHint: string
 }
 

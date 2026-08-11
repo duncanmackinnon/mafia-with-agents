@@ -9,8 +9,13 @@ import {
 } from './agentRouting'
 
 const BALANCED_CATALOG = [
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
+  'gemini-3.1-pro-preview',
+  'gemini-3.6-flash',
+  'gpt-5.6-terra',
+  'gpt-4.1',
+  'claude-sonnet-5',
+  'claude-sonnet-4-6',
+  'gemini-2.5-flash-lite',
   'gpt-4.1-mini',
   'claude-haiku-4-5',
   'qwen35-397b-a17b',
@@ -24,7 +29,7 @@ describe('automatic Agent reasoning-model routing', () => {
 
     expect(first).toEqual(second)
     expect(new Set(first).size).toBeGreaterThanOrEqual(4)
-    expect(new Set(first.map(llmProvider)).size).toBeGreaterThanOrEqual(4)
+    expect(new Set(first.map(llmProvider)).size).toBeGreaterThanOrEqual(3)
   })
 
   it('rotates seat assignments with the seed without routing from a secret role', () => {
@@ -32,8 +37,13 @@ describe('automatic Agent reasoning-model routing', () => {
       .not.toEqual(buildAgentModelDeck(BALANCED_CATALOG, 5, 118))
   })
 
-  it('prefers live-turn models and leaves a deep model out when a fast mix exists', () => {
-    expect(buildAgentModelDeck(BALANCED_CATALOG, 5, 812)).not.toContain('claude-opus-4-7')
+  it('uses a quality floor and leaves weak or deep models out when a strong mix exists', () => {
+    const deck = buildAgentModelDeck(BALANCED_CATALOG, 5, 812)
+    expect(deck).not.toContain('claude-opus-4-7')
+    expect(deck).not.toContain('claude-haiku-4-5')
+    expect(deck).not.toContain('gpt-4.1-mini')
+    expect(deck).not.toContain('gemini-2.5-flash-lite')
+    expect(deck).not.toContain('qwen35-397b-a17b')
   })
 
   it('cycles a short workspace catalog so every seat still has a route', () => {

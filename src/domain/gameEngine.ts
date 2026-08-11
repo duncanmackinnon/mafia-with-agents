@@ -95,7 +95,6 @@ export function createGame(config: GameConfig): GameState {
     voice: {
       voiceId: '',
       voiceName: 'Your microphone',
-      ttsModelId: 'eleven_multilingual_v2',
       browserHint: 'human',
     },
   }

@@ -14,7 +14,6 @@ export const DEFAULT_PERSONAS: Persona[] = [
     voice: {
       voiceId: '',
       voiceName: 'Awaiting ElevenLabs voice',
-      ttsModelId: 'eleven_flash_v2_5',
       browserHint: 'female',
     },
   },
@@ -31,7 +30,6 @@ export const DEFAULT_PERSONAS: Persona[] = [
     voice: {
       voiceId: '',
       voiceName: 'Awaiting ElevenLabs voice',
-      ttsModelId: 'eleven_flash_v2_5',
       browserHint: 'male',
     },
   },
@@ -48,7 +46,6 @@ export const DEFAULT_PERSONAS: Persona[] = [
     voice: {
       voiceId: '',
       voiceName: 'Awaiting ElevenLabs voice',
-      ttsModelId: 'eleven_flash_v2_5',
       browserHint: 'female',
     },
   },
@@ -65,7 +62,6 @@ export const DEFAULT_PERSONAS: Persona[] = [
     voice: {
       voiceId: '',
       voiceName: 'Awaiting ElevenLabs voice',
-      ttsModelId: 'eleven_flash_v2_5',
       browserHint: 'male',
     },
   },
@@ -82,7 +78,6 @@ export const DEFAULT_PERSONAS: Persona[] = [
     voice: {
       voiceId: '',
       voiceName: 'Awaiting ElevenLabs voice',
-      ttsModelId: 'eleven_flash_v2_5',
       browserHint: 'male',
     },
   },

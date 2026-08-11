@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PERSONAS } from '../domain/roster'
 import {
   assignAvailableElevenLabsVoices,
+  getElevenLabsAgentPerformance,
   getElevenLabsAgentTurn,
   speakGuideLine,
-  speakLine,
 } from './elevenlabs'
 
 afterEach(() => vi.restoreAllMocks())
@@ -50,28 +50,36 @@ describe('ElevenLabs Agent adapter', () => {
     expect(new Set(assigned.map((persona) => persona.voice.voiceId)).size).toBe(DEFAULT_PERSONAS.length)
   })
 
-  it('leaves a failed ElevenLabs line silent instead of invoking robotic fallback speech', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
-      JSON.stringify({ error: 'quota exhausted' }),
-      { status: 429, headers: { 'content-type': 'application/json' } },
+  it('passes personality variables and a voice override to one shared performer Agent', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+      JSON.stringify({
+        text: 'I am not buying that reversal.',
+        audio: { base64: 'UklGRg==', mimeType: 'audio/wav' },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
     ))
 
-    const result = await speakLine(
-      'A public statement.',
-      {
-        voiceId: 'voice-1',
-        voiceName: 'Studio Voice',
-        ttsModelId: 'eleven_flash_v2_5',
-        browserHint: 'female',
+    const result = await getElevenLabsAgentPerformance({
+      draft: 'I am not buying that reversal.',
+      voiceId: 'voice-1',
+      seat: {
+        name: 'Mara Voss',
+        personality: 'Direct, evidence-led prosecutor.',
+        speakingStyle: 'Short declarative sentences.',
+        voiceSignature: 'A clean theory beats a cloud of maybes.',
       },
-      'elevenlabs',
-    )
-
-    expect(result).toEqual({
-      played: false,
-      source: 'silent',
-      error: 'quota exhausted',
     })
+
+    const [, init] = fetchMock.mock.calls[0]
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/elevenlabs/perform-turn')
+    expect(JSON.parse(String(init?.body))).toEqual(expect.objectContaining({
+      voiceId: 'voice-1',
+      seat: expect.objectContaining({
+        name: 'Mara Voss',
+        personality: 'Direct, evidence-led prosecutor.',
+      }),
+    }))
+    expect(result.text).toBe('I am not buying that reversal.')
   })
 
   it('requests guide speech with text only and leaves a failed cue silent', async () => {

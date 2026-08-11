@@ -27,13 +27,15 @@ export function llmProvider(modelId: string): LlmProvider {
   return 'other'
 }
 
-/** Lower values favor models that are usually suitable for a live voice turn. */
-function latencyRank(modelId: string) {
+/** Lower values favor models that combine strong game reasoning with live-turn latency. */
+function modelRank(modelId: string) {
   const model = modelId.toLowerCase()
-  if (/flash[-_ ]?lite|nano/.test(model)) return 0
-  if (/flash|haiku|mini|qwen|turbo/.test(model)) return 1
-  if (/sonnet|4o|4\.1/.test(model)) return 2
-  if (/opus|\bpro\b|max|deep|reasoning/.test(model)) return 4
+  if (/flash[-_ ]?lite|\blite\b|(?:^|[-_ ])(?:nano|mini)(?:$|[-_ ])|haiku|qwen|grok/.test(model)) return 6
+  if (/sonnet[-_ ]?5|sonnet[-_ ]?4[-_ ]?6|gpt[-_ ]?5[-_. ]?[4-9]/.test(model)) return 0
+  if (/sonnet|gpt[-_ ]?5|gemini[-_ ]?3(?:\.1)?[-_ ]?pro|gemini[-_ ]?3\.[5-9][-_ ]?flash/.test(model)) return 1
+  if (/gpt[-_ ]?4(?:o|\.1)|gemini[-_ ]?2\.5[-_ ]?pro/.test(model)) return 2
+  if (/opus|max|deep|reasoning/.test(model)) return 5
+  if (/flash|turbo/.test(model)) return 4
   return 3
 }
 
@@ -44,8 +46,8 @@ function uniqueModels(modelIds: readonly string[]) {
 
 /**
  * Creates a reproducible, provider-diverse model deck for the NPC seats.
- * Deep/slow models are left out when at least two providers offer a live-turn
- * candidate. A short catalog is cycled instead of silently losing seats.
+ * Lightweight models are left out when at least two providers offer a strong
+ * live-turn candidate. A short catalog is cycled instead of silently losing seats.
  */
 export function buildAgentModelDeck(
   modelIds: readonly string[],
@@ -58,9 +60,9 @@ export function buildAgentModelDeck(
   const unique = uniqueModels(modelIds)
   if (!unique.length) return []
 
-  const liveCandidates = unique.filter((model) => latencyRank(model) <= 2)
-  const liveProviders = new Set(liveCandidates.map(llmProvider))
-  const candidates = liveProviders.size >= 2 ? liveCandidates : unique
+  const strongCandidates = unique.filter((model) => modelRank(model) <= 2)
+  const strongProviders = new Set(strongCandidates.map(llmProvider))
+  const candidates = strongProviders.size >= 2 ? strongCandidates : unique
 
   const groups = new Map<LlmProvider, string[]>()
   for (const model of candidates) {
@@ -72,12 +74,12 @@ export function buildAgentModelDeck(
     .map(([provider, models]) => ({
       provider,
       models: [...models].sort((left, right) =>
-        latencyRank(left) - latencyRank(right)
+        modelRank(left) - modelRank(right)
         || seededRank(seed + 2003, left) - seededRank(seed + 2003, right)
         || left.localeCompare(right)),
     }))
     .sort((left, right) =>
-      latencyRank(left.models[0]) - latencyRank(right.models[0])
+      modelRank(left.models[0]) - modelRank(right.models[0])
       || seededRank(seed + 3001, left.provider) - seededRank(seed + 3001, right.provider)
       || left.provider.localeCompare(right.provider))
 
@@ -86,7 +88,7 @@ export function buildAgentModelDeck(
   const remaining = candidates
     .filter((model) => !picked.has(model))
     .sort((left, right) =>
-      latencyRank(left) - latencyRank(right)
+      modelRank(left) - modelRank(right)
       || seededRank(seed + 4001, left) - seededRank(seed + 4001, right)
       || left.localeCompare(right))
   const ordered = [...providerPicks, ...remaining]
