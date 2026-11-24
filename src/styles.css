@@ -476,12 +476,13 @@ summary:focus-visible {
   width: 100%;
   min-width: 0;
   height: 38px;
-  padding: 0 10px;
+  padding: 6px 10px;
   color: #e9e0d3;
   background: #24221e;
   border: 1px solid rgba(255,255,255,0.13);
   border-radius: 0;
-  font-size: 9px;
+  font-size: 12px;
+  line-height: 1.35;
 }
 
 .setup-microphone-field small {
@@ -739,12 +740,13 @@ summary:focus-visible {
 .settings-fields input {
   min-width: 0;
   height: 34px;
-  padding: 0 9px;
+  padding: 4px 9px;
   color: #e9e0d3;
   background: #24221e;
   border: 1px solid rgba(255,255,255,0.12);
   border-radius: 0;
-  font-size: 9px;
+  font-size: 11px;
+  line-height: 1.35;
 }
 
 .voice-lab-footnote {

@@ -83,12 +83,12 @@ async function getSharedAgentReadiness(force = false): Promise<AgentReadinessRep
     }
   }
 
-  if (!force && agentReadinessCache && Date.now() - agentReadinessCache.checkedAt < 30_000) {
+  if (!force && agentReadinessCache && Date.now() - agentReadinessCache.checkedAt < 300_000) {
     return agentReadinessCache.report
   }
 
   try {
-    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsAgentId)}`)
+    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsAgentId)}`, undefined, 7_000)
     if (!result.ok) {
       throw new Error(`Agent lookup returned HTTP ${result.status}.`)
     }
@@ -120,12 +120,12 @@ async function getSharedAgentReadiness(force = false): Promise<AgentReadinessRep
 async function getPerformerAgentReadiness(force = false): Promise<PerformerReadinessReport> {
   if (!elevenLabsApiKey || !elevenLabsVoiceAgentId) return emptyPerformerReadiness()
 
-  if (!force && performerReadinessCache && Date.now() - performerReadinessCache.checkedAt < 30_000) {
+  if (!force && performerReadinessCache && Date.now() - performerReadinessCache.checkedAt < 300_000) {
     return performerReadinessCache.report
   }
 
   try {
-    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsVoiceAgentId)}`)
+    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsVoiceAgentId)}`, undefined, 7_000)
     if (!result.ok) throw new Error(`Live voice Agent lookup returned HTTP ${result.status}.`)
     const report = inspectElevenLabsPerformerReadiness(await result.json())
     performerReadinessCache = { checkedAt: Date.now(), report }
