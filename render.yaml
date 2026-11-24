@@ -1,0 +1,71 @@
+services:
+  - type: web
+    name: mafia-rooms
+    runtime: node
+    plan: 1c-2g
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22
+      - key: DATABASE_URL
+        fromDatabase:
+          name: mafia-state
+          property: connectionString
+      - key: MULTIPLAYER_ENABLED
+        value: true
+      - key: SHARED_VOICE_ENABLED
+        value: false
+      - key: ADVANCED_AGENTS_ENABLED
+        value: false
+      - key: PROVIDER_RATES_VERIFIED
+        value: false
+      - key: MAX_ACTIVE_ROOMS
+        value: 10
+      - key: ROOM_ALLOWED_ORIGINS
+        sync: false
+      - key: ROOM_PUBLIC_WS_URL
+        sync: false
+      - key: VOICE_WORKER_SECRET
+        generateValue: true
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: LIVEKIT_MAX_MICROS_PER_PARTICIPANT_MINUTE
+        value: 0
+      - key: SCRIBE_MAX_MICROS_PER_SECOND
+        value: 0
+      - key: TTS_MAX_MICROS_PER_CHARACTER
+        value: 0
+  - type: worker
+    name: mafia-voice
+    runtime: docker
+    plan: 1c-2g
+    dockerfilePath: workers/voice/Dockerfile
+    dockerContext: .
+    envVars:
+      - key: ROOM_WORKER_WS_URL
+        sync: false
+      - key: VOICE_WORKER_SECRET
+        fromService:
+          type: web
+          name: mafia-rooms
+          envVarKey: VOICE_WORKER_SECRET
+      - key: ELEVENLABS_API_KEY
+        sync: false
+databases:
+  - name: mafia-state
+    plan: 0.1c-256mb
+    databaseName: mafia
+    user: mafia
+    ipAllowList: []

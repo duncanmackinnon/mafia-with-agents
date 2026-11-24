@@ -2,6 +2,9 @@ import 'dotenv/config'
 import express from 'express'
 import WebSocket from 'ws'
 import { z } from 'zod'
+import { roomService, voiceBridge } from './gameRuntime.js'
+import { createVoicePermissions } from './voicePermissions.js'
+import ttsHandler from './tts.js'
 import { modelForStableAgentSeat } from '../src/domain/agentRouting.js'
 import { gameGuideCue } from '../src/domain/onboarding.js'
 import {
@@ -38,7 +41,41 @@ const configuredAgentLlmModels = [...new Set(
 )].slice(0, 64)
 
 app.disable('x-powered-by')
+app.use((_request, response, next) => {
+  response.set({
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-Frame-Options': 'DENY',
+    'Permissions-Policy': 'microphone=(self)',
+  })
+  next()
+})
+app.use('/api/voice', createVoicePermissions(roomService.store))
 app.use(express.json({ limit: '64kb' }))
+app.all('/api/tts', (request, response) => { void ttsHandler(request, response) })
+app.use('/api', voiceBridge.router)
+app.get('/api/ready', async (_request, response) => {
+  try { await roomService.store.list(Date.now()); response.set('Cache-Control', 'no-store').json({ ready: true }) }
+  catch { response.status(503).json({ ready: false }) }
+})
+app.use('/api/rooms', (request, response, next) => {
+  if (process.env.MULTIPLAYER_ENABLED === 'false' && (request.path === '/join' || (request.method === 'POST' && request.path === '/' && request.body?.mode !== 'practice'))) {
+    response.status(503).json({ error: 'Private rooms are currently unavailable. Solo practice is ready.' }); return
+  }
+  next()
+}, roomService.router)
+app.get('/api/config', (_request, response) => response.set('Cache-Control', 'no-store').json({
+  multiplayer: process.env.MULTIPLAYER_ENABLED !== 'false',
+  voice: voiceBridge.available(),
+  advancedAgents: process.env.ADVANCED_AGENTS_ENABLED === 'true' && process.env.PROVIDER_RATES_VERIFIED === 'true' && Boolean(process.env.OPENAI_API_KEY),
+  budgetUsd: 3,
+}))
+app.use('/api/elevenlabs', (request, response, next) => {
+  if (process.env.NODE_ENV === 'production' && ['/agent-turn', '/live-session', '/guide-speech'].includes(request.path)) {
+    response.status(410).json({ error: 'Agent sessions are managed by the authenticated game room.' }); return
+  }
+  next()
+})
 
 function requireElevenLabs(res: express.Response) {
   if (elevenLabsApiKey) return true
@@ -83,12 +120,12 @@ async function getSharedAgentReadiness(force = false): Promise<AgentReadinessRep
     }
   }
 
-  if (!force && agentReadinessCache && Date.now() - agentReadinessCache.checkedAt < 30_000) {
+  if (!force && agentReadinessCache && Date.now() - agentReadinessCache.checkedAt < 300_000) {
     return agentReadinessCache.report
   }
 
   try {
-    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsAgentId)}`)
+    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsAgentId)}`, undefined, 7_000)
     if (!result.ok) {
       throw new Error(`Agent lookup returned HTTP ${result.status}.`)
     }
@@ -120,12 +157,12 @@ async function getSharedAgentReadiness(force = false): Promise<AgentReadinessRep
 async function getPerformerAgentReadiness(force = false): Promise<PerformerReadinessReport> {
   if (!elevenLabsApiKey || !elevenLabsVoiceAgentId) return emptyPerformerReadiness()
 
-  if (!force && performerReadinessCache && Date.now() - performerReadinessCache.checkedAt < 30_000) {
+  if (!force && performerReadinessCache && Date.now() - performerReadinessCache.checkedAt < 300_000) {
     return performerReadinessCache.report
   }
 
   try {
-    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsVoiceAgentId)}`)
+    const result = await elevenLabsFetch(`/v1/convai/agents/${encodeURIComponent(elevenLabsVoiceAgentId)}`, undefined, 7_000)
     if (!result.ok) throw new Error(`Live voice Agent lookup returned HTTP ${result.status}.`)
     const report = inspectElevenLabsPerformerReadiness(await result.json())
     performerReadinessCache = { checkedAt: Date.now(), report }

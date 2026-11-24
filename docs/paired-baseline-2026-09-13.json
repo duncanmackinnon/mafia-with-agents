@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "evaluationDate": "2026-09-13",
+  "mode": "free deterministic whole-game comparison",
+  "currentGitBase": "be81c1fa7565b942ae7ef1c37955ad71da73df40",
+  "sourceStatus": "Evaluated working-tree implementation was uncommitted; the git base identifies the inherited repository state, not a release commit.",
+  "benchmarkStage": "Initial deterministic implementation, before subsequent conversation-quality and meaningful-pass refinements. This is historical baseline evidence; it is not a measurement of the final refined policy, and re-running after source changes may differ.",
+  "sourceFiles": [
+    "evals/paired.ts",
+    "src/domain/multiplayerEngine.ts",
+    "src/domain/gameEngine.ts",
+    "server/rooms/projections.ts",
+    "server/agents/policy.ts",
+    "server/agents/memory.ts"
+  ],
+  "command": "npx tsx evals/paired.ts --pairs 200 --seed 20260913",
+  "options": {
+    "pairs": 200,
+    "seed": 20260913,
+    "maximumRounds": 20,
+    "discussionPassesPerDay": 2,
+    "bootstrapSamples": 2000
+  },
+  "pairs": 200,
+  "games": 400,
+  "seedClusters": 25,
+  "candidatePolicy": "current deterministic policy with seat-private memory",
+  "opponentPolicy": "original deterministic policy through a scoped legacy adapter",
+  "roleBalancedWinRate": {
+    "candidate": 0.29,
+    "legacy": 0.31,
+    "difference": -0.02
+  },
+  "paired95PercentInterval": {
+    "method": "percentile bootstrap resampling complete original seed clusters",
+    "seedClusters": 25,
+    "samples": 2000,
+    "lower95": -0.07,
+    "upper95": 0.03
+  },
+  "roles": [
+    {
+      "role": "villager",
+      "pairs": 50,
+      "candidateWinRate": 0.12,
+      "legacyWinRate": 0.12
+    },
+    {
+      "role": "sheriff",
+      "pairs": 50,
+      "candidateWinRate": 0.1,
+      "legacyWinRate": 0.12
+    },
+    {
+      "role": "doctor",
+      "pairs": 50,
+      "candidateWinRate": 0.12,
+      "legacyWinRate": 0.12
+    },
+    {
+      "role": "mafia",
+      "pairs": 50,
+      "candidateWinRate": 0.82,
+      "legacyWinRate": 0.88
+    }
+  ],
+  "draws": {
+    "candidate": 0,
+    "legacy": 0
+  },
+  "fallbacks": {
+    "candidate": 0,
+    "legacy": 0
+  },
+  "providerCalls": 0,
+  "costUsd": 0,
+  "acceptanceGate": {
+    "scope": "offline policy comparison only",
+    "requiredDifference": 0.08,
+    "minimumPairs": 200,
+    "requiresIntervalAboveZero": true,
+    "requiresZeroFallbacks": true,
+    "passed": false
+  },
+  "interpretation": "The eight-percentage-point strength target was not met. The paired interval includes zero, so this result establishes neither candidate improvement nor statistically clear legacy superiority. No policy tuning was performed against these evaluation seeds.",
+  "limitations": [
+    "Only one focal seat changes policy in a pair. Roles, cast, private world seed, opponents and speaking schedule are otherwise identical.",
+    "Legacy speech, vote and night choices call the original engine; its initial suspicion formula is reproduced. Unknown roles are placeholders and only each acting seat's own knowledge is supplied.",
+    "The old centralized Mafia selector is adapted to individual nominations, and solo-human first-night immunity is absent. Both arms use the same authoritative multiplayer rules.",
+    "Each living player receives two scripted speaking opportunities per day. There are no humans, voice interruptions, private Mafia chat or paid models in this benchmark.",
+    "Draws at the 20-round safety bound count as non-wins. Invalid or failed decisions count as fallbacks and pass; they are never silently replaced by another strategy.",
+    "Confidence intervals resample whole original seed clusters, preserving all roles and both sizes. Twenty-five independent clusters provide limited statistical power.",
+    "A result against this fixed legacy population does not establish live-AI superiority, strength against heterogeneous or human opponents, or deployed latency."
+  ]
+}

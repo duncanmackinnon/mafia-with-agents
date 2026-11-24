@@ -1,0 +1,77 @@
+{
+  "mode": "free deterministic whole-game comparison",
+  "seed": 20260913,
+  "pairs": 200,
+  "games": 400,
+  "candidatePolicy": "current deterministic policy with seat-private memory",
+  "opponentPolicy": "original deterministic policy through a scoped legacy adapter",
+  "roleBalancedWinRate": {
+    "candidate": 0.28,
+    "legacy": 0.31,
+    "difference": -0.02999999999999997
+  },
+  "paired95PercentInterval": {
+    "seedClusters": 25,
+    "samples": 2000,
+    "lower95": -0.07999999999999996,
+    "upper95": 0.014999999999999958
+  },
+  "roles": [
+    {
+      "role": "villager",
+      "pairs": 50,
+      "candidateWinRate": 0.14,
+      "legacyWinRate": 0.12
+    },
+    {
+      "role": "sheriff",
+      "pairs": 50,
+      "candidateWinRate": 0.06,
+      "legacyWinRate": 0.12
+    },
+    {
+      "role": "doctor",
+      "pairs": 50,
+      "candidateWinRate": 0.14,
+      "legacyWinRate": 0.12
+    },
+    {
+      "role": "mafia",
+      "pairs": 50,
+      "candidateWinRate": 0.78,
+      "legacyWinRate": 0.88
+    }
+  ],
+  "draws": {
+    "candidate": 0,
+    "legacy": 0
+  },
+  "fallbacks": {
+    "candidate": 0,
+    "legacy": 0
+  },
+  "providerCalls": 0,
+  "costUsd": 0,
+  "acceptanceGate": {
+    "scope": "offline policy comparison only",
+    "requiredDifference": 0.08,
+    "minimumPairs": 200,
+    "passed": false
+  },
+  "limitations": [
+    "Only one focal seat changes policy in a pair. Roles, cast, private world seed, opponents and speaking schedule are otherwise identical.",
+    "Legacy speech, vote and night choices call the original engine; its initial suspicion formula is reproduced. Unknown roles are placeholders and only the focal seat's own knowledge is supplied.",
+    "The old centralized Mafia selector is adapted to individual nominations, and solo-human first-night immunity is absent. Both arms use the same authoritative multiplayer rules.",
+    "Each living player receives two scripted speaking opportunities per day. There are no humans, voice interruptions, private Mafia chat or paid models in this benchmark.",
+    "Draws at the 20-round safety bound count as non-wins. Invalid or failed decisions count as fallbacks and pass; they are never silently replaced by another strategy.",
+    "Confidence intervals resample whole original seed clusters, preserving all roles and both sizes. A single cluster has no interval; a small number of clusters is weak evidence.",
+    "A positive result against this fixed legacy population does not establish live-AI superiority, strength against heterogeneous or human opponents, or deployed latency."
+  ],
+  "evaluationDate": "2026-09-13",
+  "sourceHashes": {
+    "policy": "8DE37919BFCBE5BA14392CCA379EF2CAAEB7EDAF7E05986A1168E17143B0E229",
+    "memory": "F99EF53C69449FD335755FA200EE83AF0704B8EB526175CB5A4E7108E6B8FAFF",
+    "engine": "B4FB5EF51EFCC63298E1C47C30FF852ACCC2E459272410794646F41D86832277",
+    "evaluator": "AA6B4DE3DB6F584D911A0EAD94F124523D6D6CD05C92DECA2EAD63C066821C77"
+  }
+}

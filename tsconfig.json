@@ -17,5 +17,5 @@
     "jsx": "react-jsx",
     "types": ["vite/client", "node"]
   },
-  "include": ["api", "src", "server", "vite.config.ts"]
+  "include": ["api", "src", "server", "evals", "vite.config.ts"]
 }

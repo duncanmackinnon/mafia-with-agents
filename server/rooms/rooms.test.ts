@@ -1,0 +1,513 @@
+import { createServer, type Server } from 'node:http'
+import { randomUUID } from 'node:crypto'
+import express from 'express'
+import { afterEach, describe, expect, it } from 'vitest'
+import { WebSocket } from 'ws'
+import { createRoomService, MemoryRoomStore, projectAgentObservation, projectRoom, type RoomService, type RoomServiceOptions, type RoomSpeech } from './index.js'
+import type { AgentDecision, AgentObservation, RoomAction, RoomSnapshot } from '../../src/shared/rooms.js'
+import type { StoredRoom } from './model.js'
+
+const cleanup: (() => Promise<void>)[] = []
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!() })
+async function fixture(options: { playerCount?: 6 | 12 } & Pick<RoomServiceOptions, 'voiceAvailable' | 'onSpeech' | 'agentPolicy'> = {}) {
+  let time = 1_000_000
+  const store = new MemoryRoomStore()
+  const errors: unknown[] = []
+  const service = createRoomService({ store, clock: () => time, onError: error => errors.push(error), ...options })
+  const app = express(); app.use('/api/rooms', service.router)
+  const server = createServer(app); service.attachWebSockets(server)
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address() as { port: number }
+  const base = `http://127.0.0.1:${address.port}`
+  cleanup.push(async () => { await service.close(); await new Promise<void>(resolve => server.close(() => resolve())) })
+  async function request(path: string, cookie?: string, body?: unknown) {
+    const result = await fetch(base + '/api/rooms' + path, {
+      method: body === undefined ? 'GET' : 'POST', headers: { ...(cookie ? { cookie } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    return { status: result.status, cookie: result.headers.get('set-cookie')?.split(';')[0] ?? cookie ?? '', body: await result.json() as RoomSnapshot & { ticket?: string; code?: string } }
+  }
+  const created = await request('', undefined, { name: 'Alice', avatarId: 'mara', playerCount: options.playerCount ?? 6, mode: 'online', voiceEnabled: !!options.voiceAvailable })
+  const first = { cookie: created.cookie, snapshot: created.body }
+  async function join(name = 'Bob') { const joined = await request('/join', undefined, { name, avatarId: 'theo', code: first.snapshot.room.code }); return { cookie: joined.cookie, snapshot: joined.body } }
+  async function command(player: typeof first, action: RoomAction, commandId = randomUUID()) {
+    return request(`/${first.snapshot.room.code}/commands`, player.cookie, { ...action, commandId, gameId: player.snapshot.room.gameId, phaseId: player.snapshot.room.phaseId })
+  }
+  async function refresh(player: typeof first) { const result = await request(`/${first.snapshot.room.code}`, player.cookie); player.snapshot = result.body; return result }
+  async function begin(players = [first]) {
+    for (const player of players) { const result = await command(player, { type: 'ready', payload: { ready: true } }); player.snapshot = result.body }
+    first.snapshot = (await command(first, { type: 'start' })).body
+    for (const player of players) await refresh(player)
+    return (await store.read(first.snapshot.room.code))!
+  }
+  return { service, store, server, base, request, first, join, command, refresh, begin, errors, setTime(value: number) { time = value }, now: () => time }
+}
+async function flush() { await new Promise<void>(resolve => setImmediate(resolve)); await new Promise<void>(resolve => setImmediate(resolve)) }
+
+describe('private room service', () => {
+  it('authenticates seats, protects commands, and accepts simultaneous independent readiness', async () => {
+    const f = await fixture(); const bob = await f.join()
+    expect(bob.snapshot.room.seats.filter(seat => seat.isHuman)).toHaveLength(2)
+    expect((await f.request(`/${f.first.snapshot.room.code}`)).status).toBe(403)
+    expect((await f.command(bob, { type: 'start' })).status).toBe(409)
+    const game = await f.begin([f.first, bob])
+    expect(game.game?.players.filter(player => player.isHuman)).toHaveLength(2)
+    expect(f.first.snapshot.self.role).toBeDefined()
+    expect(f.first.snapshot.room.seats.every(seat => seat.revealedRole === undefined)).toBe(true)
+    expect((await f.join('Charlie')).snapshot.code).toBe('GAME_STARTED')
+  })
+  it('persists and broadcasts your customized lobby creature, deduplicates retries and retains it in the match', async () => {
+    const f = await fixture(); const bob = await f.join()
+    const avatarId = `creature_${'a'.repeat(55)}`
+    expect(avatarId).toHaveLength(64)
+    await f.command(bob, { type: 'ready', payload: { ready: true } })
+    const commandId = randomUUID()
+    const changed = await f.command(bob, { type: 'avatar', payload: { avatarId } }, commandId)
+    expect(changed.status).toBe(200)
+    const changedSeat = changed.body.room.seats.find(seat => seat.id === bob.snapshot.self.seatId)!
+    expect(changedSeat.avatarId).toBe(avatarId); expect(changedSeat.ready).toBe(true)
+    const repeated = await f.command(bob, { type: 'avatar', payload: { avatarId: 'ignored_retry' } }, commandId)
+    expect(repeated.status).toBe(200)
+    expect(repeated.body.room.revision).toBe(changed.body.room.revision)
+    await f.refresh(f.first)
+    expect(f.first.snapshot.room.seats.find(seat => seat.id === bob.snapshot.self.seatId)?.avatarId).toBe(avatarId)
+    expect((await f.store.read(f.first.snapshot.room.code))!.members.find(member => member.id === bob.snapshot.self.seatId)?.avatarId).toBe(avatarId)
+    const started = await f.begin([f.first, bob])
+    expect(started.game!.players.find(player => player.id === bob.snapshot.self.seatId)?.avatarId).toBe(avatarId)
+  })
+  it('derives the avatar owner from authentication and never lets a supplied seat id select another player', async () => {
+    const f = await fixture(); const bob = await f.join()
+    const path = `/${f.first.snapshot.room.code}/commands`
+    const command = { type: 'avatar', payload: { avatarId: 'creature_custom_Bob' }, commandId: randomUUID(), gameId: null,
+      phaseId: bob.snapshot.room.phaseId, seatId: f.first.snapshot.self.seatId }
+    expect((await f.request(path, undefined, command)).status).toBe(403)
+    expect((await f.request(path, bob.cookie, { ...command, payload: { ...command.payload, seatId: f.first.snapshot.self.seatId } })).status).toBe(400)
+    expect((await f.request(path, bob.cookie, command)).status).toBe(200)
+    const current = (await f.store.read(f.first.snapshot.room.code))!
+    expect(current.members.find(member => member.id === bob.snapshot.self.seatId)?.avatarId).toBe('creature_custom_Bob')
+    expect(current.members.find(member => member.id === f.first.snapshot.self.seatId)?.avatarId).toBe('mara')
+  })
+  it('locks creature changes after the match starts', async () => {
+    const f = await fixture(); const started = await f.begin()
+    const before = started.game!.players[0].avatarId
+    const result = await f.command(f.first, { type: 'avatar', payload: { avatarId: 'creature_too_late' } })
+    expect(result.status).toBe(409); expect(result.body.code).toBe('WRONG_PHASE')
+    const current = (await f.store.read(started.code))!
+    expect(current.members[0].avatarId).toBe(before)
+    expect(current.game!.players[0].avatarId).toBe(before)
+  })
+  it.each(['', 'a'.repeat(65), 'contains spaces', 'path/segment', '<script>', '🐙'])('rejects an invalid creature identifier (%s)', async avatarId => {
+    const f = await fixture()
+    expect((await f.command(f.first, { type: 'avatar', payload: { avatarId } })).status).toBe(400)
+    expect((await f.store.read(f.first.snapshot.room.code))!.members[0].avatarId).toBe('mara')
+  })
+  it('assigns room-specific public bot appearances that stay fixed through joins, dealing and hidden-role changes', async () => {
+    const f = await fixture({ playerCount: 12 })
+    const initialBots = f.first.snapshot.room.seats.filter(seat => !seat.isHuman)
+    const appearance = new Map(initialBots.map(seat => [seat.id, seat.avatarId]))
+    expect(new Set(appearance.values()).size).toBe(11)
+    for (const bot of initialBots) {
+      expect(bot.avatarId).toBe(`bot_${f.first.snapshot.room.id.replaceAll('-', '')}_${bot.id.slice('agent-'.length)}`)
+      expect(bot.avatarId.length).toBeLessThanOrEqual(64)
+      expect(bot.avatarId).toMatch(/^[a-zA-Z0-9_-]+$/)
+    }
+    const bob = await f.join()
+    expect(bob.snapshot.room.seats.filter(seat => !seat.isHuman).every(seat => seat.avatarId === appearance.get(seat.id))).toBe(true)
+    const room = await f.begin([f.first, bob])
+    expect(room.game!.players.filter(player => !player.isHuman).every(player => player.avatarId === appearance.get(player.id))).toBe(true)
+    const reversedRoles = room.game!.players.map(player => player.role).reverse()
+    room.game!.roleSeed = 'different-private-dealing-seed'.repeat(2)
+    room.game!.players.forEach((player, index) => { player.role = reversedRoles[index] })
+    expect(projectRoom(room, f.first.snapshot.self.seatId, f.now()).room.seats.filter(seat => !seat.isHuman).every(seat => seat.avatarId === appearance.get(seat.id))).toBe(true)
+    const other = await fixture({ playerCount: 12 })
+    expect(other.first.snapshot.room.seats.filter(seat => !seat.isHuman).every(seat => seat.avatarId !== appearance.get(seat.id))).toBe(true)
+  })
+  it('rejects lobby speech as an unavailable action without an internal service error', async () => {
+    const f = await fixture()
+    expect((await f.command(f.first, { type: 'statement', payload: { text: 'Too early.' } })).body.code).toBe('CANNOT_SPEAK')
+    expect((await f.command(f.first, { type: 'mafia-chat', payload: { text: 'Too early.' } })).body.code).toBe('CANNOT_SPEAK')
+    expect(f.errors).toEqual([])
+  })
+  it('seals choices with idempotent retries and rejects commands from earlier phases', async () => {
+    const f = await fixture(); await f.begin()
+    await f.store.transaction(f.first.snapshot.room.code, room => { room.game!.phase = 'vote'; room.game!.phaseId = 'vote-phase'; room.game!.deadline = f.now() + 30_000 })
+    await f.refresh(f.first)
+    const targetId = f.first.snapshot.self.legalTargetIds[0]
+    const commandId = randomUUID()
+    expect((await f.command(f.first, { type: 'vote', payload: { targetId } }, commandId)).status).toBe(200)
+    expect((await f.command(f.first, { type: 'vote', payload: { targetId } }, commandId)).status).toBe(200)
+    expect((await f.command(f.first, { type: 'vote', payload: { targetId } })).status).toBe(409)
+    const stored = (await f.store.read(f.first.snapshot.room.code))!
+    expect(Object.keys(stored.game!.ballots)).toHaveLength(1)
+    expect(f.first.snapshot.room.votes).toEqual([])
+    const stale = { ...f.first, snapshot: { ...f.first.snapshot, room: { ...f.first.snapshot.room, phaseId: 'old-phase' } } }
+    expect((await f.command(stale, { type: 'vote', payload: { targetId } })).body.code).toBe('STALE_PHASE')
+  })
+  it('rejects actions at the deadline even before the next timer tick advances the phase', async () => {
+    const f = await fixture(); const room = await f.begin()
+    await f.store.transaction(room.code, current => { current.game!.phase = 'vote'; current.game!.phaseId = 'vote-phase'; current.game!.deadline = f.now() + 100 })
+    await f.refresh(f.first)
+    const targetId = f.first.snapshot.self.legalTargetIds[0]
+    f.setTime(f.now() + 100)
+    expect((await f.command(f.first, { type: 'vote', payload: { targetId } })).body.code).toBe('PHASE_ENDED')
+    expect((await f.store.read(room.code))!.game!.ballots).toEqual({})
+  })
+  it('never exposes another role, ledger, private message, or role seed in a public projection', async () => {
+    const f = await fixture(); const bob = await f.join(); const room = await f.begin([f.first, bob])
+    room.game!.players[0].role = 'villager'; room.game!.players[1].role = 'mafia'; room.game!.players[2].role = 'mafia'
+    room.game!.players[1].knowledge['secret-target'] = 'mafia'
+    room.game!.privateNotices[room.game!.players[1].id] = 'OTHER_PRIVATE_SENTINEL'
+    room.game!.events.push({ id: 'secret', sequence: 1, round: 1, phase: 'night', createdAt: f.now(), speaker: 'Bob', text: 'TEAM_SECRET_SENTINEL', kind: 'speech', audience: [room.game!.players[1].id] })
+    const snapshot = projectRoom(room, f.first.snapshot.self.seatId, f.now())
+    expect(JSON.stringify(snapshot)).not.toMatch(/OTHER_PRIVATE_SENTINEL|TEAM_SECRET_SENTINEL|roleSeed|secret-target/)
+    expect(JSON.stringify(snapshot)).not.toContain(room.game!.roleSeed)
+    const observation = projectAgentObservation(room, room.game!.players[3].id, f.now())
+    expect(JSON.stringify(observation)).not.toMatch(/TEAM_SECRET_SENTINEL|roleSeed|secret-target/)
+    expect(Object.keys(snapshot.room.seats[1]).sort()).toEqual(['alive', 'avatarId', 'color', 'connected', 'controller', 'id', 'isHuman', 'name', 'ready'])
+  })
+  it('keeps night confirmations private, including the public revision and transcript sequence', async () => {
+    const f = await fixture(); const bob = await f.join(); await f.begin([f.first, bob])
+    await f.store.transaction(f.first.snapshot.room.code, room => {
+      room.game!.phase = 'night'; room.game!.phaseId = 'night-phase'; room.game!.players[0].role = 'sheriff'; room.game!.players[1].role = 'villager'
+    })
+    await f.refresh(f.first); await f.refresh(bob)
+    const before = JSON.stringify(bob.snapshot.room)
+    const result = await f.command(f.first, { type: 'night', payload: { targetId: f.first.snapshot.self.legalTargetIds[0] } })
+    expect(result.body.self.submitted).toBe(true)
+    await f.refresh(bob)
+    expect(JSON.stringify(bob.snapshot.room)).toBe(before)
+  })
+  it('consumes a WebSocket ticket once and sends only the authenticated snapshot', async () => {
+    const f = await fixture()
+    const ticket = (await f.request(`/${f.first.snapshot.room.code}/ticket`, f.first.cookie, {})).body.ticket
+    const socket = new WebSocket(f.base.replace('http', 'ws') + '/api/rooms/socket')
+    await new Promise<void>(resolve => socket.on('open', resolve))
+    const received = new Promise<string>(resolve => socket.once('message', data => resolve(data.toString())))
+    socket.send(JSON.stringify({ type: 'auth', ticket }))
+    const snapshot = JSON.parse(await received)
+    expect(snapshot.type).toBe('snapshot'); expect(snapshot.snapshot.self.seatId).toBe(f.first.snapshot.self.seatId)
+    const replay = new WebSocket(f.base.replace('http', 'ws') + '/api/rooms/socket')
+    await new Promise<void>(resolve => replay.on('open', resolve))
+    const rejected = new Promise<number>(resolve => replay.once('close', code => resolve(code)))
+    replay.send(JSON.stringify({ type: 'auth', ticket }))
+    expect(await rejected).toBe(1008)
+    socket.close()
+  })
+  it('reserves concurrent model and voice costs in one ledger without exceeding the cap', async () => {
+    const f = await fixture(); const room = await f.begin(); const gameId = room.game!.id
+    const results = await Promise.all(Array.from({ length: 20 }, (_, index) => f.service.reserveCost(room.code, gameId, index % 2 ? 'voice' : 'routine', 200_000, `parallel-${index}`)))
+    const accepted = results.filter(Boolean)
+    const stored = (await f.store.read(room.code))!
+    expect(accepted.length).toBeLessThan(20)
+    expect(stored.budget.spentUsd + stored.budget.reservedUsd).toBeLessThanOrEqual(3)
+    expect(stored.budget.mode).toBe('text')
+    expect(stored.game!.events.some(event => event.text.includes('continuing with free text'))).toBe(true)
+    const first = accepted[0]!
+    await f.service.settleCost(room.code, gameId, first.id)
+    const unknown = (await f.store.read(room.code))!.budgetState.reservations.find(item => item.id === first.id)!
+    expect(unknown.status).toBe('unknown'); expect(unknown.maximumMicros).toBe(200_000)
+  })
+  it('transfers host, activates a disconnected-seat proxy, and lets the human reclaim without changing a sealed vote', async () => {
+    const f = await fixture(); const bob = await f.join(); await f.begin([f.first, bob])
+    await f.store.transaction(f.first.snapshot.room.code, room => { room.members[0].disconnectedAt = f.now(); room.game!.deadline = f.now() + 300_000 })
+    f.setTime(f.now() + 31_000); await f.refresh(bob); await f.service.tick()
+    let stored = (await f.store.read(f.first.snapshot.room.code))!
+    expect(stored.hostId).toBe(bob.snapshot.self.seatId)
+    f.setTime(f.now() + 60_000); await f.refresh(bob); await f.service.tick(); await flush()
+    stored = (await f.store.read(f.first.snapshot.room.code))!
+    expect(stored.members[0].proxy).toBe(true)
+    await f.store.transaction(stored.code, room => { room.game!.ballots[room.members[0].id] = room.game!.players[2].id })
+    await f.refresh(f.first)
+    stored = (await f.store.read(stored.code))!
+    expect(stored.members[0].proxy).toBe(false)
+    expect(stored.game!.ballots[stored.members[0].id]).toBe(stored.game!.players[2].id)
+  })
+  it('freezes an empty room and restores its remaining phase time on reconnect', async () => {
+    const f = await fixture(); const room = await f.begin()
+    const deadline = f.now() + 45_000
+    await f.store.transaction(room.code, current => {
+      current.game!.phase = 'night'; current.game!.phaseId = 'night-phase'; current.game!.deadline = deadline
+      current.members[0].disconnectedAt = f.now()
+    })
+    await f.service.tick()
+    let stored = (await f.store.read(room.code))!
+    expect(stored.suspendedAt).toBe(f.now())
+    const remaining = deadline - f.now()
+    f.setTime(f.now() + 91_000); await f.service.tick(); await flush()
+    stored = (await f.store.read(room.code))!
+    expect(stored.game!.phase).toBe('night')
+    expect(stored.game!.nightActions).toEqual({})
+    expect(stored.suspendedAt).toBeDefined()
+    await f.refresh(f.first)
+    stored = (await f.store.read(room.code))!
+    expect(stored.suspendedAt).toBeUndefined(); expect(stored.game!.deadline).toBe(f.now() + remaining)
+  })
+  it('does not put unplayed voice text in public events, captions, or AI observations', async () => {
+    let speech: RoomSpeech | undefined
+    const f = await fixture({ voiceAvailable: true, onSpeech: value => { speech = value } }); const room = await f.begin()
+    await f.store.transaction(room.code, current => { current.game!.phase = 'discussion'; current.game!.phaseId = 'discussion-phase'; current.game!.deadline = f.now() + 180_000; current.nextAgentAt = f.now() })
+    await f.service.tick(); f.setTime(f.now() + 1100); await f.refresh(f.first); await f.service.tick(); await flush()
+    expect(speech).toBeDefined()
+    let stored = (await f.store.read(room.code))!
+    expect(JSON.stringify(projectRoom(stored, f.first.snapshot.self.seatId, f.now()))).not.toContain(speech!.text)
+    expect(JSON.stringify(projectAgentObservation(stored, speech!.seatId, f.now()))).not.toContain(speech!.text)
+    await f.service.handleVoiceEvent({ code: room.code, gameId: room.game!.id, phaseId: 'discussion-phase', type: 'human-speaking', seatId: f.first.snapshot.self.seatId, speaking: true })
+    const prefix = speech!.text.split(' ').slice(0, 4).join(' ')
+    await f.service.handleVoiceEvent({ ...speech!, type: 'playback-ended', text: prefix })
+    stored = (await f.store.read(room.code))!
+    const spoken = stored.game!.events.filter(event => event.kind === 'speech')
+    expect(spoken.at(-1)?.text).toBe(prefix); expect(spoken.at(-1)?.interrupted).toBe(true)
+    expect(JSON.stringify(projectAgentObservation(stored, speech!.seatId, f.now()))).not.toContain(speech!.text)
+  })
+  it('retains overlapping human speakers and rejects dead or stale voice events', async () => {
+    const f = await fixture({ voiceAvailable: true }); const bob = await f.join(); const room = await f.begin([f.first, bob])
+    await f.store.transaction(room.code, current => { current.game!.phase = 'discussion'; current.game!.phaseId = 'discussion-phase' })
+    const base = { code: room.code, gameId: room.game!.id, phaseId: 'discussion-phase', type: 'human-speaking' as const, speaking: true }
+    await f.service.handleVoiceEvent({ ...base, seatId: f.first.snapshot.self.seatId }); await f.service.handleVoiceEvent({ ...base, seatId: bob.snapshot.self.seatId })
+    expect((await f.store.read(room.code))!.humanSpeakingIds).toHaveLength(2)
+    expect(await f.service.handleVoiceEvent({ ...base, phaseId: 'stale', seatId: bob.snapshot.self.seatId })).toBe(false)
+    await f.store.transaction(room.code, current => { current.game!.players[1].alive = false })
+    expect(await f.service.handleVoiceEvent({ ...base, seatId: bob.snapshot.self.seatId })).toBe(false)
+  })
+  it('fences ownership immediately when another coordinator takes an expired lease', async () => {
+    const f = await fixture(); const room = await f.store.read(f.first.snapshot.room.code)
+    const first = await f.store.lease(room!.code, 'one', f.now(), 100)
+    expect(await f.store.lease(room!.code, 'two', f.now(), 100)).toBeUndefined()
+    const second = await f.store.lease(room!.code, 'two', f.now() + 101, 100)
+    expect(second!.epoch).toBe(first!.epoch + 1)
+    expect((await f.store.read(room!.code))!.coordinatorEpoch).toBe(second!.epoch)
+  })
+  it('allows optional Astra denials without interrupting a room or spending from its protected reserve', async () => {
+    const f = await fixture(); const room = await f.begin()
+    expect(await f.service.reserveCost(room.code, room.game!.id, 'astra', 300_000, 'too-expensive')).toBeUndefined()
+    expect((await f.store.read(room.code))!.budget.mode).toBe('enhanced')
+    expect(await f.service.reserveCost(room.code, room.game!.id, 'essential', 100_000, 'legal-vote')).toBeDefined()
+  })
+  it('does not reveal private night model activity through spending totals or public revisions', async () => {
+    const f = await fixture(); const room = await f.begin()
+    await f.store.transaction(room.code, current => { current.game!.phase = 'night'; current.game!.phaseId = 'night-phase' })
+    await f.refresh(f.first)
+    const publicBefore = JSON.stringify(f.first.snapshot.room)
+    const reservation = await f.service.reserveCost(room.code, room.game!.id, 'essential', 100_000, 'private-night-choice')
+    await f.service.settleCost(room.code, room.game!.id, reservation!.id, 50_000)
+    await f.refresh(f.first)
+    expect(JSON.stringify(f.first.snapshot.room)).toBe(publicBefore)
+    expect((await f.store.read(room.code))!.budgetState.reservations[0].chargedMicros).toBe(50_000)
+  })
+  it('retains the complete public match record beyond three hundred messages', async () => {
+    const f = await fixture(); const room = await f.begin()
+    room.game!.events = Array.from({ length: 350 }, (_, index) => ({ id: `public-${index}`, sequence: index, round: 1, phase: 'discussion', createdAt: f.now(), speaker: 'Town', text: `Statement ${index}`, kind: 'speech', audience: 'public' }))
+    const view = projectRoom(room, f.first.snapshot.self.seatId, f.now())
+    expect(view.room.transcript).toHaveLength(350)
+    expect(view.room.transcript[0].text).toBe('Statement 0')
+  })
+  it('records nothing when a cancelled utterance had no confirmed playback', async () => {
+    const f = await fixture({ voiceAvailable: true }); const room = await f.begin()
+    const actor = room.game!.players.find(player => !player.isHuman)!
+    await f.store.transaction(room.code, current => {
+      current.pendingSpeeches = { never: { gameId: room.game!.id, phaseId: 'old-discussion', round: 1, seatId: actor.id, text: 'UNHEARD_TAIL_SENTINEL', createdAt: f.now() } }
+    })
+    expect(await f.service.handleVoiceEvent({ code: room.code, gameId: room.game!.id, phaseId: 'old-discussion', type: 'playback-ended', utteranceId: 'never', text: '' })).toBe(true)
+    const current = (await f.store.read(room.code))!
+    expect(JSON.stringify(projectRoom(current, f.first.snapshot.self.seatId, f.now()))).not.toContain('UNHEARD_TAIL_SENTINEL')
+    expect(current.pendingSpeeches).toEqual({})
+  })
+  it.each([6, 12] as const)('completes a %i-seat mixed human and agent game through the real command API', async playerCount => {
+    const f = await fixture({ playerCount }); const bob = await f.join()
+    const players = [f.first, bob]
+    await f.begin(players)
+    for (let step = 0; step < 120; step += 1) {
+      for (const human of players) {
+        await f.refresh(human)
+        const self = human.snapshot.self
+        const action: RoomAction | undefined = self.capabilities.acknowledge ? { type: 'acknowledge' }
+          : self.capabilities.night ? { type: 'night', payload: { targetId: self.legalTargetIds[0] } }
+            : self.capabilities.vote ? { type: 'vote', payload: { targetId: self.legalTargetIds[0] } } : undefined
+        if (action) expect((await f.command(human, action)).status).toBe(200)
+      }
+      await f.service.tick(); await flush()
+      const current = (await f.store.read(f.first.snapshot.room.code))!
+      if (current.game!.phase === 'game-over') break
+      f.setTime(current.game!.deadline! + 1)
+      for (const human of players) await f.refresh(human)
+      await f.service.tick(); await flush()
+    }
+    await f.refresh(f.first)
+    expect(f.first.snapshot.room.phase).toBe('game-over')
+    expect(['town', 'mafia']).toContain(f.first.snapshot.room.winner)
+    expect(f.first.snapshot.room.seats).toHaveLength(playerCount)
+    expect(f.first.snapshot.room.seats.filter(seat => seat.isHuman)).toHaveLength(2)
+    expect(f.first.snapshot.room.seats.every(seat => !!seat.revealedRole)).toBe(true)
+    expect(f.first.snapshot.room.transcript.some(event => event.text.startsWith('Votes:'))).toBe(true)
+    expect(f.errors).toEqual([])
+  })
+  it.each(['statement', 'phase', 'lease', 'deadline'] as const)('discards a deferred speech result after its %s context changes', async trigger => {
+    let observed: AgentObservation | undefined
+    let work: { signal: AbortSignal; isCurrent: () => boolean } | undefined
+    let finish: ((decision: AgentDecision) => void) | undefined
+    const f = await fixture({ agentPolicy: (observation, context) => {
+      observed = observation; work = context
+      return new Promise(resolve => { finish = resolve })
+    } })
+    const initial = await f.begin()
+    await f.store.transaction(initial.code, room => {
+      room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000
+      room.nextAgentAt = f.now()
+    })
+    await f.service.tick(); f.setTime(f.now() + 1100); await f.refresh(f.first); await f.service.tick(); await flush()
+    expect(observed).toBeDefined()
+    const speechObservation = observed!
+    const finishSpeech = finish!
+    if (trigger === 'statement') {
+      expect((await f.command(f.first, { type: 'statement', payload: { text: 'My new evidence changes this discussion.' } })).status).toBe(200)
+      expect(work!.signal.aborted).toBe(true)
+      expect(work!.isCurrent()).toBe(false)
+    } else if (trigger === 'phase') {
+      await f.store.transaction(initial.code, room => { room.game!.deadline = f.now() })
+      await f.service.tick()
+    } else if (trigger === 'lease') {
+      f.setTime(f.now() + 15_001)
+      expect(await f.store.lease(initial.code, 'replacement-coordinator', f.now(), 15_000)).toBeDefined()
+    } else {
+      f.setTime(speechObservation.deadline!)
+      expect(work!.isCurrent()).toBe(false)
+    }
+    finishSpeech({ gameId: speechObservation.gameId, phaseId: speechObservation.phaseId, decisionWindowId: speechObservation.decisionWindowId,
+      observationVersion: speechObservation.observationVersion, seatId: speechObservation.seatId, action: { type: 'speak' },
+      speechIntent: { text: 'STALE_GENERATION_SENTINEL', evidenceIds: [] }, source: 'model' })
+    await flush()
+    const current = (await f.store.read(initial.code))!
+    expect(JSON.stringify(projectRoom(current, f.first.snapshot.self.seatId, f.now()))).not.toContain('STALE_GENERATION_SENTINEL')
+    expect(f.errors).toEqual([])
+  })
+  it('restores serialized private state, sealed actions and unknown charges under a new coordinator', async () => {
+    const f = await fixture(); const room = await f.begin()
+    await f.store.transaction(room.code, current => {
+      current.game!.phase = 'vote'; current.game!.phaseId = 'vote-phase'; current.game!.deadline = f.now() + 30_000
+      current.game!.players[0].knowledge['known-player'] = 'not-mafia'
+    })
+    await f.refresh(f.first)
+    const targetId = f.first.snapshot.self.legalTargetIds[0]
+    const commandId = randomUUID()
+    expect((await f.command(f.first, { type: 'vote', payload: { targetId } }, commandId)).status).toBe(200)
+    await f.service.tick(); await flush()
+    const reservation = await f.service.reserveCost(room.code, room.game!.id, 'essential', 120_000, 'request-with-uncertain-outcome')
+    await f.service.saveAgentRuntime(room.code, room.game!.id, { version: 1, memories: ['PRIVATE_MEMORY_SENTINEL'] })
+    const saved = JSON.parse(JSON.stringify(await f.store.read(room.code))) as StoredRoom
+    const restoredStore = new MemoryRoomStore()
+    await restoredStore.create(saved)
+    const restored = createRoomService({ store: restoredStore, clock: f.now })
+    cleanup.push(() => restored.close())
+    await restored.tick(); await flush()
+    const recovered = (await restoredStore.read(room.code))!
+    expect(recovered.coordinatorEpoch).toBeGreaterThan(saved.coordinatorEpoch)
+    expect(recovered.game!.id).toBe(saved.game!.id)
+    expect(recovered.game!.roleSeed).toBe(saved.game!.roleSeed)
+    expect(recovered.game!.deadline).toBe(saved.game!.deadline)
+    expect(recovered.game!.players[0].knowledge).toEqual({ 'known-player': 'not-mafia' })
+    expect(recovered.game!.ballots[f.first.snapshot.self.seatId]).toBe(targetId)
+    expect(recovered.commandReceipts[`${f.first.snapshot.self.seatId}:${commandId}`]).toBeDefined()
+    expect(recovered.agentRuntimeState).toEqual(saved.agentRuntimeState)
+    expect(recovered.budgetState.reservations.find(item => item.id === reservation!.id)?.status).toBe('unknown')
+    expect(recovered.budget.reservedUsd).toBe(0.12)
+    expect(JSON.stringify(projectRoom(recovered, f.first.snapshot.self.seatId, f.now()))).not.toContain('PRIVATE_MEMORY_SENTINEL')
+  })
+  it('fences old memory writes, cost admission and degradation while accepting settlement of actual old usage', async () => {
+    const f = await fixture(); const room = await f.begin()
+    const first = (await f.store.lease(room.code, 'old', f.now(), 100))!
+    const ledger = f.service.costLedger(room.code, room.game!.id, first.epoch)
+    const reservation = (await ledger.reserve('essential', 100_000, 'dispatched-before-takeover'))!
+    const second = (await f.store.lease(room.code, 'new', f.now() + 101, 100))!
+    await f.service.saveAgentRuntime(room.code, room.game!.id, { memory: 'NEW' }, second.epoch)
+    await f.service.saveAgentRuntime(room.code, room.game!.id, { memory: 'OLD' }, first.epoch)
+    expect(await ledger.reserve('essential', 100_000, 'stale-coordinator')).toBeUndefined()
+    await f.service.degradeRoom(room.code, room.game!.id, 'STALE_DEGRADATION', first.epoch)
+    await ledger.settle(reservation.id, 50_000)
+    const current = (await f.store.read(room.code))!
+    expect(current.agentRuntimeState).toEqual({ memory: 'NEW' })
+    expect(current.budget.mode).toBe('enhanced')
+    expect(current.budget.spentUsd).toBe(0.05)
+    expect(current.budgetState.reservations).toHaveLength(1)
+    expect(current.game!.events.some(event => event.text === 'STALE_DEGRADATION')).toBe(false)
+  })
+  it('shows overlapping authorized human captions without adding partial words to the Town record or agent evidence', async () => {
+    const f = await fixture({ voiceAvailable: true }); const bob = await f.join(); const initial = await f.begin([f.first, bob])
+    await f.store.transaction(initial.code, room => { room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000 })
+    const scope = { code: initial.code, gameId: initial.game!.id, phaseId: 'discussion-phase' }
+    const aliceId = f.first.snapshot.self.seatId, bobId = bob.snapshot.self.seatId
+    for (const seatId of [aliceId, bobId]) expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-speaking', seatId, speaking: true })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-caption', seatId: aliceId, text: 'ALICE_PARTIAL_SENTINEL' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-caption', seatId: bobId, text: 'BOB_PARTIAL_SENTINEL' })).toBe(true)
+    let room = (await f.store.read(initial.code))!
+    expect(projectRoom(room, aliceId, f.now()).room.humanCaptions).toHaveLength(2)
+    expect(JSON.stringify(projectAgentObservation(room, room.game!.players[2].id, f.now()))).not.toContain('PARTIAL_SENTINEL')
+    expect(room.game!.events.some(event => event.text.includes('PARTIAL_SENTINEL'))).toBe(false)
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-transcript', seatId: aliceId, text: 'Alice completed this statement.' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-speaking', seatId: bobId, speaking: false })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-caption', seatId: bobId, text: 'LATE_PARTIAL' })).toBe(false)
+    room = (await f.store.read(initial.code))!
+    expect(projectRoom(room, aliceId, f.now()).room.humanCaptions).toEqual([])
+    expect(room.game!.events.at(-1)?.text).toBe('Alice completed this statement.')
+  })
+  it('rejects captions from dead or stale sources and clears live captions on phase change', async () => {
+    const f = await fixture({ voiceAvailable: true }); const initial = await f.begin()
+    await f.store.transaction(initial.code, room => { room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000 })
+    await f.service.tick()
+    const scope = { code: initial.code, gameId: initial.game!.id, phaseId: 'discussion-phase', seatId: f.first.snapshot.self.seatId }
+    await f.service.handleVoiceEvent({ ...scope, type: 'human-speaking', speaking: true })
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-caption', text: 'Live words' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...scope, phaseId: 'stale', type: 'human-caption', text: 'Stale words' })).toBe(false)
+    await f.store.transaction(initial.code, room => { room.game!.players[0].alive = false })
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-caption', text: 'Dead words' })).toBe(false)
+    await f.store.transaction(initial.code, room => { room.game!.players[0].alive = true; room.game!.deadline = f.now() })
+    await f.service.tick()
+    const current = (await f.store.read(initial.code))!
+    expect(current.game!.phase).toBe('vote')
+    expect(current.humanCaptions).toEqual({})
+    expect(projectRoom(current, scope.seatId, f.now()).room.humanCaptions).toEqual([])
+  })
+  it('accepts only current monotonic playback prefixes for captions and records nothing until completion', async () => {
+    const f = await fixture({ voiceAvailable: true }); const initial = await f.begin()
+    const actor = initial.game!.players.find(player => !player.isHuman)!
+    const text = 'CONFIRMED_PREFIX_SENTINEL and the remainder'
+    await f.store.transaction(initial.code, room => {
+      room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000
+      room.floor = { speakerId: actor.id, utteranceId: 'spoken', status: 'speaking' }
+      room.pendingSpeeches = { spoken: { gameId: room.game!.id, phaseId: 'discussion-phase', round: 1, seatId: actor.id, text, createdAt: f.now() } }
+    })
+    const event = { code: initial.code, gameId: initial.game!.id, phaseId: 'discussion-phase', utteranceId: 'spoken', type: 'playback-progress' as const }
+    expect(await f.service.handleVoiceEvent({ ...event, text: 'CONFIRMED_PREFIX_SENTINEL' })).toBe(true)
+    let room = (await f.store.read(initial.code))!
+    expect(projectRoom(room, f.first.snapshot.self.seatId, f.now()).room.floor.caption).toBe('CONFIRMED_PREFIX_SENTINEL')
+    expect(room.game!.events.some(item => item.text.includes('CONFIRMED_PREFIX_SENTINEL'))).toBe(false)
+    expect(JSON.stringify(projectAgentObservation(room, actor.id, f.now()))).not.toContain('CONFIRMED_PREFIX_SENTINEL')
+    for (const invalid of [{ text: 'fabricated words' }, { text: 'CONFIRMED' }, { text, utteranceId: 'other' }, { text, phaseId: 'stale' }, { text, gameId: 'other' }]) {
+      expect(await f.service.handleVoiceEvent({ ...event, ...invalid })).toBe(false)
+    }
+    expect(await f.service.handleVoiceEvent({ ...event, type: 'playback-ended', text: 'CONFIRMED_PREFIX_SENTINEL' })).toBe(true)
+    room = (await f.store.read(initial.code))!
+    expect(room.game!.events.at(-1)?.text).toBe('CONFIRMED_PREFIX_SENTINEL')
+    expect(room.floor.caption).toBeUndefined()
+  })
+  it('rotates after a discussion pass and keeps yielded seats quiet until the observation changes', async () => {
+    const calledSeats: string[] = []
+    const f = await fixture({ agentPolicy: async observation => {
+      calledSeats.push(observation.seatId)
+      return { gameId: observation.gameId, phaseId: observation.phaseId, decisionWindowId: observation.decisionWindowId,
+        observationVersion: observation.observationVersion, seatId: observation.seatId, action: { type: 'pass' }, source: 'deterministic' }
+    } })
+    const initial = await f.begin()
+    await f.store.transaction(initial.code, room => { room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000 })
+    await f.service.tick(); f.setTime(f.now() + 1100); await f.refresh(f.first)
+    for (let iteration = 0; iteration < 10; iteration++) { await f.service.tick(); await flush() }
+    expect(calledSeats).toHaveLength(5)
+    expect(new Set(calledSeats).size).toBe(5)
+    const quiet = (await f.store.read(initial.code))!
+    expect(quiet.floor).toEqual({ status: 'idle' })
+    expect(quiet.game!.events.filter(event => event.kind === 'speech')).toEqual([])
+    expect((await f.command(f.first, { type: 'statement', payload: { text: 'I suspect Mara because her vote changed.' } })).status).toBe(200)
+    f.setTime(f.now() + 400); await f.service.tick(); await flush()
+    expect(calledSeats).toHaveLength(6)
+    expect(f.errors).toEqual([])
+  })
+})

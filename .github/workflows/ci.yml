@@ -1,0 +1,46 @@
+name: Mafia checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  game-and-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: mafia_test
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: mafia_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U mafia_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://mafia_test:disposable_ci_only@127.0.0.1:5432/mafia_test
+      ADVANCED_AGENTS_ENABLED: 'false'
+      SHARED_VOICE_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failures
+          path: test-results/
+          retention-days: 7
+      - run: npm run eval:agents
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r workers/voice/requirements.txt
+      - run: python -m unittest discover -s workers/voice -p 'test_*.py'

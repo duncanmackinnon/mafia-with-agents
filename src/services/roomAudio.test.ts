@@ -1,0 +1,277 @@
+// @vitest-environment jsdom
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { RoomSnapshot } from '../shared/rooms'
+import { useRoomAudio } from './roomAudio'
+
+const livekit = vi.hoisted(() => {
+  const events = {
+    TrackSubscribed: 'trackSubscribed', TrackUnsubscribed: 'trackUnsubscribed',
+    AudioPlaybackStatusChanged: 'audioPlaybackStatusChanged', Disconnected: 'disconnected',
+    Reconnecting: 'reconnecting', Reconnected: 'reconnected', ActiveSpeakersChanged: 'activeSpeakersChanged',
+    ParticipantPermissionsChanged: 'participantPermissionsChanged',
+  }
+  class Room {
+    static instances: Room[] = []
+    static configure: ((room: Room) => void) | undefined
+    handlers = new Map<string, Set<(...args: unknown[]) => void>>()
+    canPlaybackAudio = false
+    microphoneEnabled = false
+    localParticipant = {
+      permissions: { canPublish: true },
+      setMicrophoneEnabled: vi.fn(async (enabled: boolean) => { this.microphoneEnabled = enabled }),
+    }
+    connect = vi.fn(async (_url: string, _token: string) => undefined)
+    disconnect = vi.fn(async () => { this.microphoneEnabled = false; this.emit(events.Disconnected) })
+    startAudio = vi.fn(async () => { this.canPlaybackAudio = true })
+    switchActiveDevice = vi.fn(async (_kind: string, _deviceId: string) => undefined)
+    constructor(readonly options: unknown) { Room.instances.push(this); Room.configure?.(this) }
+    on(name: string, listener: (...args: unknown[]) => void) {
+      const handlers = this.handlers.get(name) ?? new Set()
+      handlers.add(listener); this.handlers.set(name, handlers); return this
+    }
+    off(name: string, listener: (...args: unknown[]) => void) { this.handlers.get(name)?.delete(listener); return this }
+    removeAllListeners() { this.handlers.clear(); return this }
+    emit(name: string, ...args: unknown[]) { for (const listener of this.handlers.get(name) ?? []) listener(...args) }
+  }
+  return { Room, events }
+})
+const request = vi.hoisted(() => vi.fn())
+vi.mock('livekit-client', () => ({ Room: livekit.Room, RoomEvent: livekit.events, Track: { Kind: { Audio: 'audio' } } }))
+vi.mock('./roomClient', () => ({ roomRequest: request }))
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise })
+  return { promise, resolve, reject }
+}
+
+function fixture(): RoomSnapshot {
+  return {
+    room: {
+      id: 'room-a', code: 'TABLE7', gameId: 'game-a', revision: 1, phaseId: 'day-a', phase: 'discussion', round: 1,
+      playerCount: 6, hostId: 'me', deadline: null, serverTime: 1,
+      seats: [
+        { id: 'me', name: 'Alice', avatarId: 'mara', color: '#abc', isHuman: true, alive: true, connected: true, ready: true, controller: 'human' },
+        { id: 'other', name: 'Bob', avatarId: 'theo', color: '#bca', isHuman: true, alive: true, connected: true, ready: true, controller: 'human' },
+        { id: 'bot', name: 'Mara', avatarId: 'mara', color: '#cab', isHuman: false, alive: true, connected: true, ready: true, controller: 'agent' },
+      ],
+      transcript: [], floor: { status: 'idle' }, humanSpeakingIds: [], votes: [], voteSubmissionCount: 0,
+      suspended: false, voice: { enabled: true, available: true }, budget: { capUsd: 3, spentUsd: 0, reservedUsd: 0, mode: 'enhanced' },
+    },
+    self: {
+      seatId: 'me', role: 'villager', teammates: [], investigations: [], legalTargetIds: [], submitted: false,
+      roleAcknowledged: true, mafiaMessages: [], capabilities: { ready: false, start: false, acknowledge: false, speak: true, vote: false, night: false, mafiaChat: false, rematch: false },
+    },
+  }
+}
+
+function audioTrack() {
+  const element = document.createElement('audio')
+  return { kind: 'audio', element, attach: vi.fn(() => element), detach: vi.fn(() => [element]) }
+}
+
+const enumerateDevices = vi.fn()
+beforeEach(() => {
+  livekit.Room.instances = []; livekit.Room.configure = undefined
+  request.mockReset().mockResolvedValue({ url: 'wss://voice.example.test', token: 'short-lived-token' })
+  enumerateDevices.mockReset().mockResolvedValue([{ kind: 'audioinput', deviceId: 'mic-1', label: 'Headset microphone' }])
+  vi.stubGlobal('navigator', { mediaDevices: { enumerateDevices } })
+})
+afterEach(async () => {
+  cleanup()
+  await Promise.resolve()
+  document.querySelectorAll('[data-mafia-audio]').forEach((element) => element.remove())
+  vi.unstubAllGlobals()
+})
+
+async function connected() {
+  const snapshot = fixture()
+  const hook = renderHook(({ state, roomConnected }) => useRoomAudio(state, roomConnected), { initialProps: { state: snapshot, roomConnected: true } })
+  await waitFor(() => expect(hook.result.current.audio.available).toBe(true))
+  await act(async () => { await hook.result.current.connect() })
+  expect(hook.result.current.audio.connected).toBe(true)
+  return { ...hook, snapshot, room: livekit.Room.instances.at(-1)! }
+}
+
+describe('shared room audio lifecycle', () => {
+  it('leaves the microphone off when a push-to-talk release races a slow enable', async () => {
+    const { result, room } = await connected()
+    await act(async () => { await result.current.setPushToTalk(true) })
+    const capture = deferred()
+    room.localParticipant.setMicrophoneEnabled.mockClear().mockImplementationOnce(async (enabled) => {
+      await capture.promise; room.microphoneEnabled = enabled
+    })
+    let press!: Promise<void>
+    let release!: Promise<void>
+    act(() => { press = result.current.setMicrophone(true) })
+    await waitFor(() => expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(true))
+    act(() => { release = result.current.setMicrophone(false) })
+    await act(async () => { capture.resolve(); await Promise.all([press, release]) })
+    expect(room.microphoneEnabled).toBe(false)
+    expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenLastCalledWith(false)
+    expect(result.current.audio.micEnabled).toBe(false)
+  })
+
+  it('keeps listening available after microphone permission is denied', async () => {
+    livekit.Room.configure = (room) => { room.localParticipant.setMicrophoneEnabled.mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError')) }
+    const { result, room } = await connected()
+    expect(result.current.audio.playbackEnabled).toBe(true)
+    expect(result.current.audio.micEnabled).toBe(false)
+    expect(result.current.audio.error).toContain('still listen and type')
+    expect(room.disconnect).not.toHaveBeenCalled()
+  })
+
+  it('keeps an established listening session when device enumeration is unavailable', async () => {
+    enumerateDevices.mockRejectedValue(new Error('Device information is unavailable'))
+    const { result, room } = await connected()
+    expect(result.current.audio.connected).toBe(true)
+    expect(result.current.audio.playbackEnabled).toBe(true)
+    expect(result.current.audio.microphones).toEqual([])
+    expect(room.disconnect).not.toHaveBeenCalled()
+  })
+
+  it('honors the server publishing permission and locks capture when the phase changes', async () => {
+    livekit.Room.configure = (room) => { room.localParticipant.permissions.canPublish = false }
+    const { result, room, rerender, snapshot } = await connected()
+    expect(room.microphoneEnabled).toBe(false)
+    await act(async () => { await result.current.setMicrophone(true) })
+    expect(room.microphoneEnabled).toBe(false)
+    await act(async () => {
+      room.localParticipant.permissions.canPublish = true
+      room.emit(livekit.events.ParticipantPermissionsChanged)
+    })
+    await waitFor(() => expect(room.microphoneEnabled).toBe(true))
+    const night = structuredClone(snapshot)
+    night.room.phase = 'night'; night.room.phaseId = 'night-a'; night.self.capabilities.speak = false
+    rerender({ state: night, roomConnected: true })
+    await waitFor(() => expect(room.microphoneEnabled).toBe(false))
+    await act(async () => { await result.current.setMicrophone(true) })
+    expect(result.current.audio.micEnabled).toBe(false)
+  })
+
+  it('stops transmitting during room transport loss while retaining the listening connection', async () => {
+    const { result, room, rerender, snapshot } = await connected()
+    expect(room.microphoneEnabled).toBe(true)
+    rerender({ state: snapshot, roomConnected: false })
+    await waitFor(() => expect(room.microphoneEnabled).toBe(false))
+    expect(result.current.audio.micEnabled).toBe(false)
+    expect(result.current.audio.connected).toBe(true)
+  })
+
+  it('requires a fresh push-to-talk press after a connection pause', async () => {
+    const { result, room, rerender, snapshot } = await connected()
+    await act(async () => { await result.current.setPushToTalk(true); await result.current.setMicrophone(true) })
+    expect(room.microphoneEnabled).toBe(true)
+    rerender({ state: snapshot, roomConnected: false })
+    await waitFor(() => expect(room.microphoneEnabled).toBe(false))
+    rerender({ state: snapshot, roomConnected: true })
+    await act(async () => { await Promise.resolve() })
+    expect(room.microphoneEnabled).toBe(false)
+    expect(result.current.audio.micEnabled).toBe(false)
+  })
+
+  it('does not resurrect audio when authorization finishes after leaving', async () => {
+    const authorization = deferred<{ url: string; token: string }>()
+    request.mockReturnValueOnce(authorization.promise)
+    const { result } = renderHook(() => useRoomAudio(fixture(), true))
+    await waitFor(() => expect(result.current.audio.available).toBe(true))
+    let joining!: Promise<void>
+    act(() => { joining = result.current.connect() })
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    const room = livekit.Room.instances[0]
+    await act(async () => { await result.current.disconnect() })
+    await act(async () => { authorization.resolve({ url: 'wss://voice.example.test', token: 'expired-room-token' }); await joining })
+    expect(room.connect).not.toHaveBeenCalled()
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled()
+    expect(result.current.audio.connected).toBe(false)
+    expect(document.querySelectorAll('[data-mafia-audio]')).toHaveLength(0)
+  })
+
+  it('preserves a new listening session while an old disconnect is still finishing', async () => {
+    const { result, room: oldRoom } = await connected()
+    const oldTrack = audioTrack()
+    act(() => oldRoom.emit(livekit.events.TrackSubscribed, oldTrack, {}, { identity: 'other' }))
+    const disconnect = deferred()
+    oldRoom.disconnect.mockImplementationOnce(() => disconnect.promise)
+    let leaving!: Promise<void>
+    act(() => { leaving = result.current.disconnect() })
+    await act(async () => { await result.current.connect() })
+    const nextRoom = livekit.Room.instances.at(-1)!
+    expect(nextRoom).not.toBe(oldRoom)
+    const nextTrack = audioTrack()
+    act(() => nextRoom.emit(livekit.events.TrackSubscribed, nextTrack, {}, { identity: 'other' }))
+    await act(async () => { disconnect.resolve(); await leaving })
+    expect(nextTrack.element.isConnected).toBe(true)
+    expect(oldTrack.element.isConnected).toBe(false)
+    expect(result.current.audio.connected).toBe(true)
+  })
+
+  it('ignores media and reconnect callbacks from a replaced room session', async () => {
+    const { result, room: oldRoom } = await connected()
+    await act(async () => { await result.current.disconnect(); await result.current.connect() })
+    const staleTrack = audioTrack()
+    act(() => {
+      oldRoom.emit(livekit.events.TrackSubscribed, staleTrack, {}, { identity: 'other' })
+      oldRoom.emit(livekit.events.Reconnecting)
+    })
+    expect(staleTrack.element.isConnected).toBe(false)
+    expect(result.current.audio.connected).toBe(true)
+    expect(result.current.audio.connecting).toBe(false)
+  })
+
+  it('keeps newly subscribed voices muted after the listener mutes playback', async () => {
+    const { result, room } = await connected()
+    await act(async () => { await result.current.setPlayback(false) })
+    const other = audioTrack()
+    const bot = audioTrack()
+    act(() => {
+      room.emit(livekit.events.TrackSubscribed, other, {}, { identity: 'other' })
+      room.emit(livekit.events.TrackSubscribed, bot, {}, { identity: 'ai-game-a' })
+    })
+    expect(other.element.muted).toBe(true)
+    expect(bot.element.muted).toBe(true)
+    expect(result.current.audio.playbackEnabled).toBe(false)
+  })
+
+  it('does not treat browser playback permission as a request to undo the listener mute', async () => {
+    const { result, room } = await connected()
+    await act(async () => { await result.current.setPlayback(false) })
+    act(() => room.emit(livekit.events.AudioPlaybackStatusChanged))
+    expect(result.current.audio.playbackEnabled).toBe(false)
+    const track = audioTrack()
+    act(() => room.emit(livekit.events.TrackSubscribed, track, {}, { identity: 'other' }))
+    expect(track.element.muted).toBe(true)
+  })
+
+  it('ignores an old playback unlock that completes after the room session was replaced', async () => {
+    const { result, room: oldRoom } = await connected()
+    await act(async () => { await result.current.setPlayback(false) })
+    const unlock = deferred()
+    oldRoom.startAudio.mockImplementationOnce(() => unlock.promise)
+    let unlocking!: Promise<void>
+    act(() => { unlocking = result.current.setPlayback(true) })
+    await act(async () => { await result.current.disconnect(); await result.current.connect() })
+    await act(async () => { await result.current.setPlayback(false) })
+    const nextTrack = audioTrack()
+    act(() => livekit.Room.instances.at(-1)!.emit(livekit.events.TrackSubscribed, nextTrack, {}, { identity: 'other' }))
+    await act(async () => { unlock.resolve(); await unlocking })
+    expect(nextTrack.element.muted).toBe(true)
+    expect(result.current.audio.playbackEnabled).toBe(false)
+  })
+
+  it('keeps the bot muted when a late floor update arrives during human speech', async () => {
+    const { room, rerender, snapshot } = await connected()
+    const bot = audioTrack()
+    act(() => {
+      room.emit(livekit.events.TrackSubscribed, bot, {}, { identity: 'ai-game-a' })
+      room.emit(livekit.events.ActiveSpeakersChanged, [{ identity: 'other' }])
+    })
+    expect(bot.element.muted).toBe(true)
+    const lateFloor = structuredClone(snapshot)
+    lateFloor.room.floor = { status: 'speaking', speakerId: 'bot', utteranceId: 'late-start-event' }
+    rerender({ state: lateFloor, roomConnected: true })
+    expect(bot.element.muted).toBe(true)
+  })
+})

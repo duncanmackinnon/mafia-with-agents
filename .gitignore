@@ -8,3 +8,8 @@ coverage/
 .agents/
 graphify-out/
 .vercel/
+.venv-voice/
+test-results/
+playwright-report/
+__pycache__/
+.pytest_cache/

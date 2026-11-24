@@ -1,0 +1,645 @@
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
+import type { IncomingMessage, Server } from 'node:http'
+import express, { type Request, type Response } from 'express'
+import { WebSocket, WebSocketServer } from 'ws'
+import { z } from 'zod'
+import {
+  addMatchEvent, advanceMatch, canAdvanceEarly, createMultiplayerMatch, GameRuleError,
+  legalMatchTargets, submitMatchAction, submitMatchSpeech,
+} from '../../src/domain/multiplayerEngine.js'
+import { rotatePersonaProfiles } from '../../src/domain/personalities.js'
+import { ALL_PERSONAS } from '../../src/domain/roster.js'
+import type { AgentDecision, AgentObservation, BudgetView, RoomCommand, RoomSnapshot } from '../../src/shared/rooms.js'
+import { createBudgetState, FREE_TEXT_NOTICE, GameBudget, type BudgetPurpose } from '../agents/budget.js'
+import { deterministicDecision } from '../agents/policy.js'
+import type { RoomMember, RoomStore, StoredRoom } from './model.js'
+import { isPresent, projectAgentObservation, projectRoom, publicSeats } from './projections.js'
+import { MemoryRoomStore, PostgresRoomStore } from './store.js'
+
+export { MemoryRoomStore, PostgresRoomStore, projectAgentObservation, projectRoom }
+export type { RoomStore, StoredRoom } from './model.js'
+
+const COOKIE_NAME = 'mafia_guest'
+const RESUME_MS = 2 * 60 * 60 * 1000
+const nameSchema = z.string().trim().min(1).max(32).refine(value => !/[\u0000-\u001f\u007f]/.test(value), 'Names cannot contain control characters.')
+const avatarSchema = z.string().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/)
+const createSchema = z.object({ name: nameSchema, avatarId: avatarSchema, playerCount: z.union([z.literal(6), z.literal(12)]), mode: z.enum(['practice', 'online']), voiceEnabled: z.boolean() }).strict()
+const joinSchema = z.object({ code: z.string().trim().min(6).max(8), name: nameSchema, avatarId: avatarSchema }).strict()
+const actionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('ready'), payload: z.object({ ready: z.boolean() }).strict() }),
+  z.object({ type: z.literal('avatar'), payload: z.object({ avatarId: avatarSchema }).strict() }),
+  ...(['start', 'acknowledge', 'advance', 'rematch', 'leave'] as const).map(type => z.object({ type: z.literal(type), payload: z.undefined().optional() })),
+  ...(['vote', 'night'] as const).map(type => z.object({ type: z.literal(type), payload: z.object({ targetId: z.string().min(1).max(100) }).strict() })),
+  ...(['statement', 'mafia-chat'] as const).map(type => z.object({ type: z.literal(type), payload: z.object({ text: z.string().trim().min(1).max(1200) }).strict() })),
+] as [z.ZodDiscriminatedUnionOption<'type'>, ...z.ZodDiscriminatedUnionOption<'type'>[]])
+const commandSchema = z.object({ commandId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/), gameId: z.string().max(100).nullable(), phaseId: z.string().min(1).max(150) }).and(actionSchema)
+const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+const normalizeCode = (value: string) => value.trim().toUpperCase()
+function roomCode() { const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; return Array.from(randomBytes(7), n => alphabet[n % alphabet.length]).join('') }
+function cookieToken(request: IncomingMessage) {
+  const cookie = request.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(`${COOKIE_NAME}=`))?.slice(COOKIE_NAME.length + 1)
+  return cookie && /^[a-f0-9]{64}$/.test(cookie) ? cookie : undefined
+}
+function publicBudget(budget: GameBudget, previous: BudgetView): BudgetView {
+  const summary = budget.summary()
+  return { ...previous, capUsd: summary.limitMicros / 1e6, spentUsd: summary.spentMicros / 1e6, reservedUsd: summary.reservedMicros / 1e6 }
+}
+function memberFor(room: StoredRoom, guestHash: string) { return room.members.find(member => member.guestHash === guestHash && !member.leftAt) }
+function requireMember(room: StoredRoom, guestHash: string) {
+  const member = memberFor(room, guestHash)
+  if (!member) throw new GameRuleError('NOT_A_MEMBER', 'Join this room before continuing.')
+  return member
+}
+
+export interface RoomSpeech {
+  code: string; roomId: string; gameId: string; phaseId: string; utteranceId: string; seatId: string; text: string; voiceId?: string
+}
+export interface VoiceEvent {
+  code: string; gameId: string; phaseId: string
+  type: 'human-speaking' | 'human-caption' | 'human-transcript' | 'playback-started' | 'playback-progress' | 'playback-ended'
+  seatId?: string; speaking?: boolean; text?: string; utteranceId?: string
+}
+export interface RoomServiceOptions {
+  store?: RoomStore
+  databaseUrl?: string
+  clock?: () => number
+  allowedOrigins?: string[]
+  publicWsUrl?: string
+  voiceAvailable?: boolean
+  agentPolicy?: (observation: AgentObservation, options: { signal: AbortSignal; isCurrent: () => boolean }) => Promise<AgentDecision>
+  onSpeech?: (speech: RoomSpeech) => Promise<void> | void
+  onSpeechCancelled?: (event: { code: string; utteranceId?: string }) => Promise<void> | void
+  onMediaPermissions?: (event: { code: string; gameId: string | null; phaseId: string; publishSeatIds: string[]; stopped: boolean }) => Promise<void> | void
+  onError?: (error: unknown) => void
+  maxRooms?: number
+}
+interface SocketClient { socket: WebSocket; code: string; guestHash: string; seatId: string; lastPong: number }
+
+export function createRoomService(options: RoomServiceOptions = {}) {
+  const now = options.clock ?? Date.now
+  const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL
+  const store: RoomStore = options.store ?? (databaseUrl ? new PostgresRoomStore(databaseUrl) : new MemoryRoomStore())
+  const router = express.Router()
+  router.use(express.json({ limit: '16kb' }))
+  const owner = randomUUID()
+  const clients = new Set<SocketClient>()
+  const pending = new Map<string, { controller: AbortController; phaseId: string; epoch: number; observationVersion: number }>()
+  const mediaSignatures = new Map<string, string>()
+  const rateCounters = new Map<string, { count: number; until: number }>()
+  const origins = new Set(options.allowedOrigins ?? (process.env.ROOM_ALLOWED_ORIGINS ?? '').split(',').map(value => value.trim()).filter(Boolean))
+  let timer: ReturnType<typeof setInterval> | undefined
+  let ticking = false
+  let closed = false
+  let lastPingAt = 0
+  let webSockets: WebSocketServer | undefined
+  let attachedServer: Server | undefined
+  let upgradeHandler: ((request: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => void) | undefined
+  const report = (error: unknown) => options.onError?.(error)
+  function rateLimit(request: Request, name: string, limit: number, milliseconds: number) {
+    const key = `${request.ip ?? request.socket.remoteAddress}:${name}`
+    const current = rateCounters.get(key)
+    const counter = current && current.until > now() ? current : { count: 0, until: now() + milliseconds }
+    counter.count += 1; rateCounters.set(key, counter)
+    if (rateCounters.size > 4000) for (const [id, value] of rateCounters) if (value.until <= now()) rateCounters.delete(id)
+    if (counter.count > limit) throw new GameRuleError('RATE_LIMITED', 'Please wait a moment before trying again.')
+  }
+  function checkOrigin(request: IncomingMessage) {
+    const origin = request.headers.origin
+    if (!origin) return true
+    if (origins.has(origin)) return true
+    const host = request.headers.host
+    return origin === `https://${host}` || origin === `http://${host}`
+  }
+  function guest(request: Request, response?: Response) {
+    let token = cookieToken(request)
+    if (!token && response) {
+      token = randomBytes(32).toString('hex')
+      response.append('Set-Cookie', `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${request.secure || request.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production' ? '; Secure' : ''}`)
+    }
+    if (!token) throw new GameRuleError('SESSION_REQUIRED', 'Join a room to create your player session.')
+    return hash(token)
+  }
+  function checkRoom(room: StoredRoom | undefined): asserts room is StoredRoom {
+    if (!room) throw new GameRuleError('ROOM_NOT_FOUND', 'That room was not found. Check its code.')
+    if (room.closed || room.expiresAt <= now()) throw new GameRuleError('ROOM_CLOSED', 'This room has expired.')
+  }
+  function cancelWork(code: string, phaseOnly?: string) {
+    for (const [key, work] of pending) if (key.startsWith(`${code}:`) && (!phaseOnly || work.phaseId === phaseOnly)) { work.controller.abort(); pending.delete(key) }
+  }
+  function cancelSpeech(code: string, utteranceId?: string) {
+    for (const [key, work] of pending) if (key === `${code}:speech`) { work.controller.abort(); pending.delete(key) }
+    void Promise.resolve(options.onSpeechCancelled?.({ code, utteranceId })).catch(report)
+  }
+  function mediaPermissions(room: StoredRoom) {
+    const publishSeatIds = room.game?.phase === 'discussion' && !room.suspendedAt && room.voiceEnabled && room.budget.mode === 'enhanced'
+      ? room.game.players.filter(player => player.isHuman && player.alive && room.members.some(member => member.id === player.id && !member.proxy && isPresent(member, now()))).map(player => player.id) : []
+    const phaseId = room.game?.phaseId ?? `${room.id}:lobby`
+    const stopped = !!room.suspendedAt || room.budget.mode === 'text' || !room.game || room.game.phase === 'game-over' || !room.members.some(member => isPresent(member, now()))
+    const signature = `${room.game?.id}:${phaseId}:${stopped}:${publishSeatIds.join(',')}`
+    if (mediaSignatures.get(room.code) === signature) return
+    mediaSignatures.set(room.code, signature)
+    void Promise.resolve(options.onMediaPermissions?.({ code: room.code, gameId: room.game?.id ?? null, phaseId, publishSeatIds, stopped })).catch(report)
+  }
+  function broadcast(room: StoredRoom, onlySeatId?: string) {
+    for (const client of clients) {
+      if (client.code !== room.code || (onlySeatId && client.seatId !== onlySeatId) || client.socket.readyState !== WebSocket.OPEN) continue
+      if (!memberFor(room, client.guestHash)) { client.socket.close(1008, 'Membership ended'); continue }
+      client.socket.send(JSON.stringify({ type: 'snapshot', snapshot: projectRoom(room, client.seatId, now(), !!options.voiceAvailable) }))
+    }
+    if (!onlySeatId) mediaPermissions(room)
+  }
+  function touch(room: StoredRoom, member: RoomMember) {
+    const wasAbsent = !isPresent(member, now())
+    member.lastSeenAt = now(); member.disconnectedAt = undefined
+    if (member.proxy) { member.proxy = false; member.controlEpoch += 1; room.revision += 1; cancelWork(room.code) }
+    if (wasAbsent) room.revision += 1
+    if (room.suspendedAt) {
+      if (room.game && room.game.deadline !== null) room.game.deadline = now() + Math.max(0, room.remainingMs ?? 0)
+      room.suspendedAt = undefined; room.remainingMs = undefined; room.revision += 1; room.nextAgentAt = now() + 1000
+    }
+    room.expiresAt = now() + (room.game ? RESUME_MS : 30 * 60_000)
+  }
+  async function authorize(request: Request, rawCode: string) {
+    const code = normalizeCode(rawCode)
+    const guestHash = guest(request)
+    const result = await store.transaction(code, room => { checkRoom(room); const member = requireMember(room, guestHash); touch(room, member); return member.id })
+    checkRoom(result?.room)
+    const snapshot = projectRoom(result.room, result!.value, now(), !!options.voiceAvailable)
+    broadcast(result.room)
+    return { seatId: result!.value, snapshot }
+  }
+  function route(handler: (request: Request, response: Response) => Promise<void>) {
+    return (request: Request, response: Response) => {
+      response.setHeader('Cache-Control', 'no-store')
+      if (!checkOrigin(request)) { response.status(403).json({ error: 'This origin is not allowed.', code: 'ORIGIN_DENIED' }); return }
+      void handler(request, response).catch(error => {
+        if (error instanceof GameRuleError) {
+          const status = ['SESSION_REQUIRED', 'NOT_A_MEMBER', 'NOT_HOST', 'ORIGIN_DENIED'].includes(error.code) ? 403 : error.code === 'ROOM_NOT_FOUND' ? 404 : error.code === 'RATE_LIMITED' ? 429 : error.code === 'ROOM_CLOSED' ? 410 : 409
+          response.status(status).json({ error: error.message, code: error.code })
+        } else if (error instanceof z.ZodError) response.status(400).json({ error: 'Check the supplied room details.', code: 'INVALID_REQUEST' })
+        else { report(error); response.status(503).json({ error: 'The room service is temporarily unavailable.', code: 'SERVICE_UNAVAILABLE' }) }
+      })
+    }
+  }
+  router.post('/', route(async (request, response) => {
+    rateLimit(request, 'create', 10, 60 * 60_000)
+    const input = createSchema.parse(request.body)
+    if (input.mode === 'online' && process.env.NODE_ENV === 'production' && !databaseUrl && !options.store) throw new GameRuleError('PERSISTENCE_REQUIRED', 'Online rooms need the persistent room service.')
+    const guestHash = guest(request, response)
+    const active = await store.list(now())
+    if (active.length >= (options.maxRooms ?? 100)) throw new GameRuleError('ROOM_LIMIT', 'All tables are currently occupied. Try again shortly.')
+    if (active.filter(room => room.members.some(member => member.guestHash === guestHash && !member.leftAt)).length >= 3) throw new GameRuleError('ROOM_LIMIT', 'Leave an existing room before creating another.')
+    const member: RoomMember = { id: `human-${randomUUID()}`, guestHash, name: input.name, avatarId: input.avatarId, joinedAt: now(), ready: false, lastSeenAt: now(), proxy: false, controlEpoch: 0 }
+    let room: StoredRoom
+    do {
+      room = { schemaVersion: 1, id: randomUUID(), code: roomCode(), revision: 1, hostId: member.id, createdAt: now(), expiresAt: now() + 30 * 60_000,
+        mode: input.mode, playerCount: input.playerCount, voiceEnabled: input.voiceEnabled, members: [member], game: null,
+        floor: { status: 'idle' }, humanSpeakingIds: [], coordinatorEpoch: 0, nextAgentAt: 0, lastHumanSpeechAt: 0,
+        speechCounts: {}, observationVersions: {}, budgetState: createBudgetState(),
+        budget: { capUsd: 3, spentUsd: 0, reservedUsd: 0, mode: 'enhanced' }, commandReceipts: {},
+        publicBudget: { capUsd: 3, spentUsd: 0, reservedUsd: 0, mode: 'enhanced' },
+      }
+    } while (!await store.create(room))
+    response.status(201).json(projectRoom(room, member.id, now(), !!options.voiceAvailable))
+  }))
+  router.post('/join', route(async (request, response) => {
+    rateLimit(request, 'join', 30, 10 * 60_000)
+    const input = joinSchema.parse(request.body)
+    const guestHash = guest(request, response)
+    const result = await store.transaction(normalizeCode(input.code), room => {
+      checkRoom(room)
+      const current = memberFor(room, guestHash) ?? (room.game ? room.members.find(member => member.guestHash === guestHash) : undefined)
+      if (current) { current.leftAt = undefined; touch(room, current); return current.id }
+      if (room.mode === 'practice') throw new GameRuleError('PRACTICE_PRIVATE', 'Practice is a solo table. Create an online room to play together.')
+      if (room.game) throw new GameRuleError('GAME_STARTED', 'This game has started. Rejoin with your original player session.')
+      const members = room.members.filter(member => !member.leftAt)
+      if (members.length >= room.playerCount - 1) throw new GameRuleError('ROOM_FULL', 'This table is full; one seat is reserved for an agent.')
+      if (members.some(member => member.name.toLowerCase() === input.name.toLowerCase())) throw new GameRuleError('NAME_TAKEN', 'Choose a different display name for this table.')
+      const member: RoomMember = { id: `human-${randomUUID()}`, guestHash, name: input.name, avatarId: input.avatarId, joinedAt: now(), ready: false, lastSeenAt: now(), proxy: false, controlEpoch: 0 }
+      room.members.push(member); room.revision += 1; room.expiresAt = now() + 30 * 60_000
+      return member.id
+    })
+    checkRoom(result?.room); broadcast(result.room)
+    response.json(projectRoom(result.room, result!.value, now(), !!options.voiceAvailable))
+  }))
+  router.get('/:code', route(async (request, response) => { rateLimit(request, 'read', 300, 60_000); response.json((await authorize(request, String(request.params.code))).snapshot) }))
+  router.post('/:code/ticket', route(async (request, response) => {
+    rateLimit(request, 'ticket', 60, 60_000)
+    const code = normalizeCode(String(request.params.code)); await authorize(request, code)
+    const ticket = randomBytes(32).toString('hex')
+    await store.ticket(hash(ticket), { code, guestHash: guest(request), expiresAt: now() + 60_000 })
+    response.json({ ticket, ...((options.publicWsUrl ?? process.env.ROOM_PUBLIC_WS_URL) ? { wsUrl: options.publicWsUrl ?? process.env.ROOM_PUBLIC_WS_URL } : {}) })
+  }))
+
+  async function applyCommand(code: string, guestHash: string, command: RoomCommand) {
+    let wasPublic = command.type !== 'night' && command.type !== 'mafia-chat'
+    let interruptSpeech = false
+    let cancelledUtterance: string | undefined
+    const result = await store.transaction(code, room => {
+      checkRoom(room); const member = requireMember(room, guestHash); touch(room, member)
+      const receiptId = `${member.id}:${command.commandId}`
+      if (room.commandReceipts[receiptId]) return member.id
+      if (command.gameId !== (room.game?.id ?? null) || command.phaseId !== (room.game?.phaseId ?? `${room.id}:lobby`)) throw new GameRuleError('STALE_PHASE', 'The phase changed. Your table has been refreshed; choose again.')
+      if (room.game?.deadline != null && now() >= room.game.deadline && ['acknowledge', 'vote', 'night', 'statement', 'mafia-chat'].includes(command.type)) {
+        throw new GameRuleError('PHASE_ENDED', 'This phase has ended. Wait for the next phase.')
+      }
+      const view = projectRoom(room, member.id, now(), !!options.voiceAvailable)
+      const game = room.game
+      if (command.type === 'ready') {
+        if (!view.self.capabilities.ready) throw new GameRuleError('WRONG_PHASE', 'Readiness is only available in the lobby.')
+        member.ready = command.payload.ready
+      } else if (command.type === 'avatar') {
+        if (game) throw new GameRuleError('WRONG_PHASE', 'Your creature can only be changed in the lobby.')
+        member.avatarId = command.payload.avatarId
+      } else if (command.type === 'start') {
+        if (!view.self.capabilities.start) throw new GameRuleError('NOT_READY', 'The host can start once everyone is ready.')
+        const personas = rotatePersonaProfiles(ALL_PERSONAS, randomInt(1, 0x7fffffff))
+        const seats = publicSeats(room, now()).map(seat => {
+          const persona = !seat.isHuman ? personas.find(item => `agent-${item.id}` === seat.id) : undefined
+          return { id: seat.id, name: seat.name, avatarId: seat.avatarId, color: seat.color, isHuman: seat.isHuman,
+            ...(persona ? { personality: persona.personality, voiceId: persona.voice.voiceId } : {}) }
+        })
+        room.game = createMultiplayerMatch({ id: randomUUID(), roleSeed: randomBytes(32).toString('hex'), seats, now: now() })
+        room.nextAgentAt = now() + 500; room.expiresAt = now() + RESUME_MS
+      } else if (command.type === 'acknowledge') {
+        if (!view.self.capabilities.acknowledge) throw new GameRuleError('WRONG_PHASE', 'Your role has already been acknowledged.')
+        game!.acknowledged.push(member.id)
+      } else if (command.type === 'advance') {
+        if (!game || member.id !== room.hostId || game.phase !== 'discussion') throw new GameRuleError('WRONG_PHASE', 'Only the host can call the vote during discussion.')
+        advanceMatch(game, now()); cancelWork(room.code); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+        room.nextAgentAt = now() + 500; room.speechCounts = {}; room.yieldedObservations = {}
+      } else if (command.type === 'vote' || command.type === 'night') {
+        if (!view.self.capabilities[command.type]) throw new GameRuleError('ACTION_UNAVAILABLE', 'That action is not available now.')
+        submitMatchAction(game!, member.id, command.type, command.payload.targetId)
+        wasPublic = command.type === 'vote'
+      } else if (command.type === 'statement' || command.type === 'mafia-chat') {
+        if (!game) throw new GameRuleError('CANNOT_SPEAK', 'Wait for the game to begin before speaking.')
+        submitMatchSpeech(game, member.id, command.payload.text, now(), command.type === 'mafia-chat')
+        wasPublic = command.type === 'statement'
+        if (wasPublic) { room.lastHumanSpeechAt = now(); room.nextAgentAt = now() + 400; interruptSpeech = true; cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' } }
+      } else if (command.type === 'rematch') {
+        if (!view.self.capabilities.rematch) throw new GameRuleError('NOT_HOST', 'Only the host can prepare the rematch after the game.')
+        cancelWork(code); room.game = null; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+        room.members = room.members.filter(item => !item.leftAt)
+        room.members.forEach(item => { item.ready = false; item.proxy = false; item.controlEpoch += 1 })
+        room.budgetState = createBudgetState(); room.budget = { capUsd: 3, spentUsd: 0, reservedUsd: 0, mode: 'enhanced' }
+        room.publicBudget = { ...room.budget }; room.pendingSpeeches = {}
+        room.agentRuntimeState = undefined; room.speechCounts = {}; room.yieldedObservations = {}; room.lastAgentSeatId = undefined; room.expiresAt = now() + 30 * 60_000
+      } else if (command.type === 'leave') {
+        member.leftAt = now(); member.disconnectedAt = now(); member.proxy = !!game; member.controlEpoch += 1
+        if (room.hostId === member.id) room.hostId = room.members.find(item => !item.leftAt && isPresent(item, now()))?.id ?? room.hostId
+        if (!game && room.members.every(item => item.leftAt)) room.closed = true
+      }
+      if (wasPublic) room.revision += 1
+      room.commandReceipts[receiptId] = { gameId: command.gameId, phaseId: command.phaseId }
+      const receiptKeys = Object.keys(room.commandReceipts)
+      if (receiptKeys.length > 2000) for (const key of receiptKeys.slice(0, receiptKeys.length - 2000)) delete room.commandReceipts[key]
+      return member.id
+    })
+    if (!result) throw new GameRuleError('ROOM_NOT_FOUND', 'This room was not found.')
+    if (command.type !== 'leave') checkRoom(result.room)
+    if (interruptSpeech) cancelSpeech(code, cancelledUtterance)
+    if (wasPublic) broadcast(result.room)
+    else if (command.type === 'mafia-chat') {
+      for (const player of result.room.game?.players.filter(player => player.alive && player.role === 'mafia') ?? []) broadcast(result.room, player.id)
+    } else broadcast(result.room, result!.value)
+    return projectRoom(result.room, result!.value, now(), !!options.voiceAvailable)
+  }
+  router.post('/:code/commands', route(async (request, response) => {
+    rateLimit(request, 'commands', 100, 60_000)
+    const command = commandSchema.parse(request.body) as RoomCommand
+    response.json(await applyCommand(normalizeCode(String(request.params.code)), guest(request), command))
+  }))
+
+  function basicDecision(observation: AgentObservation): AgentDecision {
+    return deterministicDecision(observation)
+  }
+  async function launchAgent(room: StoredRoom, seatId: string, speaking: boolean, leaseEpoch: number) {
+    const key = `${room.code}:${speaking ? 'speech' : seatId}`
+    if (pending.has(key) || !room.game) return
+    const observation = projectAgentObservation(room, seatId, now())
+    const memberEpoch = room.members.find(member => member.id === seatId)?.controlEpoch ?? 0
+    const controller = new AbortController()
+    const work = { controller, phaseId: observation.phaseId, epoch: leaseEpoch, observationVersion: observation.observationVersion }
+    pending.set(key, work)
+    const isCurrent = () => pending.get(key) === work && !controller.signal.aborted && (observation.deadline === null || now() < observation.deadline)
+    const timeout = setTimeout(() => controller.abort(), speaking ? 8_000 : 12_000)
+    timeout.unref?.()
+    try {
+      let decision: AgentDecision
+      try {
+        decision = options.agentPolicy && room.budget.mode === 'enhanced'
+          ? await options.agentPolicy(observation, { signal: controller.signal, isCurrent }) : basicDecision(observation)
+      } catch (error) {
+        if (controller.signal.aborted) return
+        report(error); decision = basicDecision(observation)
+      }
+      if (!isCurrent()) return
+      const result = await store.transaction(room.code, current => {
+        const game = current.game
+        if (!game || game.id !== observation.gameId || game.phaseId !== observation.phaseId || current.coordinatorEpoch !== leaseEpoch || current.suspendedAt || (game.deadline !== null && now() >= game.deadline)) return undefined
+        const actor = game.players.find(player => player.id === seatId)
+        const member = current.members.find(item => item.id === seatId)
+        if (!actor?.alive || (actor.isHuman && !member?.proxy) || (member?.controlEpoch ?? 0) !== memberEpoch) return undefined
+        const fresh = projectAgentObservation(current, seatId, now())
+        if (fresh.observationVersion !== observation.observationVersion || decision.gameId !== game.id || decision.phaseId !== game.phaseId || decision.seatId !== seatId || decision.decisionWindowId !== observation.decisionWindowId || decision.observationVersion !== observation.observationVersion) return undefined
+        if (speaking) {
+          if (current.humanSpeakingIds.length || now() - current.lastHumanSpeechAt < 400 || game.phase !== 'discussion') return undefined
+          const text = decision.action.type === 'speak' ? decision.speechIntent?.text.trim().slice(0, 1200) : undefined
+          if (!text) {
+            current.yieldedObservations ??= {}
+            current.yieldedObservations[seatId] = observation.observationVersion
+            current.nextAgentAt = now()
+            return undefined
+          }
+          if (current.yieldedObservations) delete current.yieldedObservations[seatId]
+          const utteranceId = randomUUID()
+          const voice = options.voiceAvailable && current.voiceEnabled && current.budget.mode === 'enhanced'
+          if (voice) {
+            current.pendingSpeeches ??= {}
+            current.pendingSpeeches[utteranceId] = { gameId: game.id, phaseId: game.phaseId, round: game.round, seatId, text, createdAt: now() }
+          } else submitMatchSpeech(game, seatId, text, now())
+          current.floor = { status: voice ? 'preparing' : 'speaking', speakerId: seatId, utteranceId, ...(!voice ? { caption: text } : {}) }
+          current.speechCounts[seatId] = (current.speechCounts[seatId] ?? 0) + 1; current.lastAgentSeatId = seatId
+          current.nextAgentAt = now() + (options.voiceAvailable && current.voiceEnabled && current.budget.mode === 'enhanced' ? 25_000 : 5000)
+          current.revision += 1
+          return { code: current.code, roomId: current.id, gameId: game.id, phaseId: game.phaseId, utteranceId, seatId, text, voiceId: actor.voiceId } satisfies RoomSpeech
+        }
+        const kind = game.phase === 'night' ? 'night' : 'vote'
+        if (game.phase !== 'night' && game.phase !== 'vote') return undefined
+        if (seatId in (kind === 'night' ? game.nightActions : game.ballots)) return undefined
+        const targetId = decision.action.type === kind ? decision.action.targetId ?? null : null
+        submitMatchAction(game, seatId, kind, targetId)
+        if (kind === 'vote') current.revision += 1
+        return undefined
+      })
+      if (!result) return
+      if (speaking || result.room.game?.phase === 'vote') broadcast(result.room)
+      if (result.value && options.voiceAvailable && result.room.voiceEnabled && result.room.budget.mode === 'enhanced') {
+        try { await options.onSpeech?.(result.value) } catch (error) { report(error); await degradeRoom(room.code, observation.gameId, 'Voice is unavailable — continuing with free text bots.') }
+      }
+    } catch (error) { report(error) }
+    finally { clearTimeout(timeout); if (pending.get(key) === work) pending.delete(key) }
+  }
+  async function tickRoom(before: StoredRoom) {
+    const lease = await store.lease(before.code, owner, now(), 15_000)
+    if (!lease) return
+    let cancelledUtterance: string | undefined
+    const result = await store.transaction(before.code, room => {
+      if (room.closed || room.expiresAt <= now()) return
+      if (before.coordinatorEpoch !== lease.epoch) {
+        room.coordinatorEpoch = lease.epoch; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 1000
+        const budget = new GameBudget(room.budgetState); budget.recoverInFlight(); room.budgetState = budget.snapshot(); room.budget = publicBudget(budget, room.budget)
+        room.revision += 1
+      }
+      for (const member of room.members) {
+        if (!member.leftAt && !member.disconnectedAt && now() - member.lastSeenAt >= 25_000) { member.disconnectedAt = member.lastSeenAt + 25_000; room.revision += 1 }
+        if (room.game && member.disconnectedAt && now() - member.disconnectedAt >= 90_000 && !member.proxy) { member.proxy = true; member.controlEpoch += 1; room.revision += 1 }
+      }
+      const host = room.members.find(member => member.id === room.hostId)
+      const present = room.members.filter(member => isPresent(member, now()))
+      if ((!host || host.leftAt || (host.disconnectedAt && now() - host.disconnectedAt >= 30_000)) && present.length) { room.hostId = present.sort((a, b) => a.joinedAt - b.joinedAt)[0].id; room.revision += 1 }
+      if (room.game && !present.length) {
+        if (!room.suspendedAt) {
+          room.suspendedAt = now(); room.remainingMs = Math.max(0, (room.game.deadline ?? now()) - now()); room.expiresAt = now() + RESUME_MS
+          cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.revision += 1
+        }
+        return
+      }
+      if (room.suspendedAt || !room.game) return
+      for (const [id, speech] of Object.entries(room.pendingSpeeches ?? {})) if (now() - speech.createdAt > 120_000) delete room.pendingSpeeches![id]
+      const game = room.game
+      if ((game.deadline !== null && now() >= game.deadline) || (canAdvanceEarly(game) && now() - game.phaseStartedAt >= 3000)) {
+        cancelledUtterance = room.floor.utteranceId
+        advanceMatch(game, now()); room.publicBudget = { ...room.budget }; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 800; room.speechCounts = {}; room.yieldedObservations = {}; room.revision += 1
+        cancelWork(room.code)
+      }
+      if (room.floor.status !== 'idle' && now() >= room.nextAgentAt) { cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' }; room.revision += 1 }
+      const authorized = new Set(game.players.filter(player => player.alive && player.isHuman && present.some(member => member.id === player.id && !member.proxy)).map(player => player.id))
+      room.humanSpeakingIds = room.humanSpeakingIds.filter(id => authorized.has(id))
+      for (const id of Object.keys(room.humanCaptions ?? {})) if (!authorized.has(id)) delete room.humanCaptions![id]
+    })
+    if (!result) return
+    const room = result.room
+    if (cancelledUtterance || room.suspendedAt) { cancelSpeech(room.code, cancelledUtterance); if (room.suspendedAt) cancelWork(room.code) }
+    if (room.revision !== before.revision) broadcast(room)
+    if (!room.game || room.suspendedAt || room.game.phase === 'game-over') return
+    const actors = room.game.players.filter(player => player.alive && (!player.isHuman || room.members.find(member => member.id === player.id)?.proxy))
+    if (room.game.phase === 'night' || room.game.phase === 'vote') {
+      for (const actor of actors) {
+        const type = room.game.phase
+        if (type === 'night' && actor.role === 'villager') continue
+        if (!(actor.id in (type === 'night' ? room.game.nightActions : room.game.ballots))) void launchAgent(room, actor.id, false, lease.epoch)
+      }
+    } else if (room.game.phase === 'discussion' && !room.humanSpeakingIds.length && room.floor.status === 'idle' && now() >= room.nextAgentAt && now() - room.lastHumanSpeechAt >= 400) {
+      const lastHuman = [...room.game.events].reverse().find(event => event.audience === 'public' && event.speakerId && room.game!.players.some(player => player.id === event.speakerId && player.isHuman))
+      const ordered = actors.filter(actor => room.yieldedObservations?.[actor.id] !== projectAgentObservation(room, actor.id, now()).observationVersion).sort((a, b) => {
+        const direct = Number(!!lastHuman?.text.toLowerCase().includes(b.name.toLowerCase().split(' ')[0])) - Number(!!lastHuman?.text.toLowerCase().includes(a.name.toLowerCase().split(' ')[0]))
+        return (a.id !== room.lastAgentSeatId && b.id !== room.lastAgentSeatId ? direct : 0) || (room.speechCounts[a.id] ?? 0) - (room.speechCounts[b.id] ?? 0) || a.id.localeCompare(b.id)
+      })
+      if (ordered[0]) void launchAgent(room, ordered[0].id, true, lease.epoch)
+    }
+  }
+  async function tick() {
+    if (ticking || closed) return
+    ticking = true
+    try {
+      for (const room of await store.list(now())) await tickRoom(room)
+      if (now() - lastPingAt >= 10_000) {
+        lastPingAt = now()
+        for (const client of clients) {
+          if (now() - client.lastPong > 25_000) client.socket.terminate()
+          else if (client.socket.readyState === WebSocket.OPEN) client.socket.ping()
+        }
+      }
+    } catch (error) { report(error) } finally { ticking = false }
+  }
+  function start() { if (!timer && !closed) { timer = setInterval(() => void tick(), 250); timer.unref?.() } }
+
+  async function handleVoiceEvent(event: VoiceEvent) {
+    let interrupted: string | undefined
+    const result = await store.transaction(normalizeCode(event.code), room => {
+      const game = room.game
+      if (!game || game.id !== event.gameId) return false
+      if (event.type === 'playback-ended') {
+        const speech = event.utteranceId ? room.pendingSpeeches?.[event.utteranceId] : undefined
+        if (!speech || speech.phaseId !== event.phaseId) return false
+        const confirmed = event.text?.trim() ?? ''
+        if (confirmed && !speech.text.startsWith(confirmed)) return false
+        if (confirmed) {
+          const line = addMatchEvent(game, confirmed, now(), { speakerId: speech.seatId, kind: 'speech' })
+          line.round = speech.round; line.phase = 'discussion'
+          if (confirmed !== speech.text) line.interrupted = true
+        }
+        delete room.pendingSpeeches![event.utteranceId!]
+        if (room.floor.utteranceId === event.utteranceId) { room.floor = { status: 'idle' }; room.nextAgentAt = now() + 400 }
+        room.revision += 1; return true
+      }
+      if (game.phaseId !== event.phaseId || game.phase !== 'discussion' || room.suspendedAt) return false
+      if (event.type === 'human-speaking' || event.type === 'human-caption' || event.type === 'human-transcript') {
+        const actor = game.players.find(player => player.id === event.seatId)
+        const member = room.members.find(item => item.id === event.seatId)
+        if (!actor?.isHuman || !actor.alive || !member || member.proxy || !isPresent(member, now()) || !room.voiceEnabled || room.budget.mode !== 'enhanced') return false
+        if (event.type === 'human-speaking') {
+          if (event.speaking) { if (!room.humanSpeakingIds.includes(actor.id)) room.humanSpeakingIds.push(actor.id) }
+          else { room.humanSpeakingIds = room.humanSpeakingIds.filter(id => id !== actor.id); if (room.humanCaptions) delete room.humanCaptions[actor.id] }
+          room.lastHumanSpeechAt = now()
+        } else if (event.type === 'human-caption') {
+          if (!room.humanSpeakingIds.includes(actor.id)) return false
+          const text = event.text?.trim().slice(0, 1200) ?? ''
+          room.humanCaptions ??= {}
+          if (text) room.humanCaptions[actor.id] = text
+          else delete room.humanCaptions[actor.id]
+        } else {
+          if (!event.text?.trim()) return false
+          submitMatchSpeech(game, actor.id, event.text, now()); room.lastHumanSpeechAt = now()
+          if (room.humanCaptions) delete room.humanCaptions[actor.id]
+        }
+        if (event.speaking || event.type === 'human-transcript') {
+          interrupted = room.floor.utteranceId
+          room.floor = { status: 'idle' }
+        }
+        room.nextAgentAt = now() + 400
+      } else {
+        if (!event.utteranceId || room.floor.utteranceId !== event.utteranceId) return false
+        if (event.type === 'playback-started') room.floor.status = 'speaking'
+        else if (event.type === 'playback-progress') {
+          const pendingSpeech = room.pendingSpeeches?.[event.utteranceId]
+          const text = event.text?.trim() ?? ''
+          if (!pendingSpeech || pendingSpeech.gameId !== game.id || pendingSpeech.phaseId !== game.phaseId || !text || !pendingSpeech.text.startsWith(text)) return false
+          if (room.floor.caption && !text.startsWith(room.floor.caption)) return false
+          room.floor.caption = text
+        }
+      }
+      room.revision += 1; return true
+    })
+    if (result?.value && (event.speaking || event.type === 'human-transcript')) cancelSpeech(normalizeCode(event.code), interrupted)
+    if (result?.value) broadcast(result.room)
+    return result?.value ?? false
+  }
+  async function degradeRoom(code: string, gameId: string, reason = FREE_TEXT_NOTICE, expectedCoordinatorEpoch?: number) {
+    const result = await store.transaction(code, room => {
+      if (room.game?.id !== gameId || (expectedCoordinatorEpoch !== undefined && room.coordinatorEpoch !== expectedCoordinatorEpoch)) return false
+      if (room.budget.mode === 'text') return false
+      room.budget.mode = 'text'; room.budget.reason = reason; addMatchEvent(room.game, reason, now()); room.revision += 1
+      room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 400; return true
+    })
+    if (result?.value) { cancelSpeech(code); cancelWork(code); broadcast(result.room) }
+  }
+  async function reserveCost(code: string, gameId: string, purpose: BudgetPurpose, maximumMicros: number, reference: string, expectedCoordinatorEpoch?: number) {
+    let degraded = false
+    const result = await store.transaction(code, room => {
+      if (room.game?.id !== gameId || room.budget.mode === 'text' || room.suspendedAt || room.game.phase === 'game-over' || (expectedCoordinatorEpoch !== undefined && room.coordinatorEpoch !== expectedCoordinatorEpoch)) return undefined
+      const budget = new GameBudget(room.budgetState)
+      const reservation = budget.reserve(purpose, maximumMicros, reference, now())
+      room.budgetState = budget.snapshot(); room.budget = publicBudget(budget, room.budget)
+      if (!reservation && purpose !== 'astra' && purpose !== 'routine') {
+        degraded = true
+        room.budget.mode = 'text'; room.budget.reason = FREE_TEXT_NOTICE
+        addMatchEvent(room.game, FREE_TEXT_NOTICE, now()); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 400; room.revision += 1
+      }
+      return reservation ? { id: reservation.id } : undefined
+    })
+    if (result && degraded) { cancelSpeech(code); cancelWork(code); broadcast(result.room) }
+    return result?.value
+  }
+  async function settleCost(code: string, gameId: string, id: string, chargedMicros?: number, undispatched = false) {
+    const result = await store.transaction(code, room => {
+      if (room.game?.id !== gameId) throw new GameRuleError('STALE_GAME', 'This spending reservation belongs to another game.')
+      const budget = new GameBudget(room.budgetState)
+      const previousMode = room.budget.mode
+      if (undispatched) budget.releaseUndispatched(id)
+      else if (chargedMicros === undefined) budget.markUnknown(id)
+      else budget.settle(id, chargedMicros)
+      room.budgetState = budget.snapshot(); room.budget = publicBudget(budget, room.budget)
+      if (budget.summary().exhausted && room.budget.mode !== 'text') {
+        room.budget.mode = 'text'; room.budget.reason = FREE_TEXT_NOTICE; addMatchEvent(room.game, FREE_TEXT_NOTICE, now())
+        room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 400
+      }
+      const visibleChange = room.game.phase !== 'night' || previousMode !== room.budget.mode
+      if (visibleChange) room.revision += 1
+      return { visibleChange, degraded: previousMode !== room.budget.mode }
+    })
+    if (result) { if (result.value.degraded) { cancelSpeech(code); cancelWork(code) }; if (result.value.visibleChange) broadcast(result.room) }
+  }
+  function costLedger(code: string, gameId: string, expectedCoordinatorEpoch?: number) {
+    return {
+      reserve: (purpose: BudgetPurpose, maximumMicros: number, reference: string) => reserveCost(code, gameId, purpose, maximumMicros, reference, expectedCoordinatorEpoch),
+      settle: (id: string, chargedMicros: number) => settleCost(code, gameId, id, chargedMicros),
+      markUnknown: (id: string) => settleCost(code, gameId, id),
+      releaseUndispatched: (id: string) => settleCost(code, gameId, id, undefined, true),
+      summary: async () => { const room = await store.read(code); if (room?.game?.id !== gameId) throw new Error('Budget game is unavailable.'); return new GameBudget(room.budgetState).summary() },
+    }
+  }
+  function attachWebSockets(server: Server) {
+    if (attachedServer) { if (attachedServer === server) return; throw new Error('Room WebSockets are already attached.') }
+    attachedServer = server
+    webSockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 })
+    upgradeHandler = (request, socket, head) => {
+      if (request.url?.split('?')[0] !== '/api/rooms/socket') return
+      if (!checkOrigin(request)) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return }
+      webSockets!.handleUpgrade(request, socket, head, websocket => webSockets!.emit('connection', websocket, request))
+    }
+    server.on('upgrade', upgradeHandler)
+    webSockets.on('connection', socket => {
+      let client: SocketClient | undefined
+      let authenticating = false
+      const authTimeout = setTimeout(() => socket.close(1008, 'Authenticate first'), 5000)
+      authTimeout.unref?.()
+      socket.on('message', raw => {
+        void (async () => {
+          if (client) { socket.close(1008, 'Send commands over the authenticated HTTP endpoint'); return }
+          if (authenticating) { socket.close(1008, 'Authentication is already in progress'); return }
+          authenticating = true
+          let message: { type?: string; ticket?: string }
+          try { message = JSON.parse(raw.toString()) as typeof message } catch { socket.close(1008, 'Invalid message'); return }
+          if (message.type !== 'auth' || typeof message.ticket !== 'string' || !/^[a-f0-9]{64}$/.test(message.ticket)) { socket.close(1008, 'Invalid ticket'); return }
+          const ticket = await store.consumeTicket(hash(message.ticket), now())
+          if (!ticket) { socket.close(1008, 'Ticket expired or already used'); return }
+          const result = await store.transaction(ticket.code, room => { checkRoom(room); const member = requireMember(room, ticket.guestHash); touch(room, member); return member.id })
+          if (!result || socket.readyState !== WebSocket.OPEN) { socket.close(1008, 'Room unavailable'); return }
+          for (const previous of clients) if (previous.code === ticket.code && previous.seatId === result.value) previous.socket.close(4001, 'Connected in another tab')
+          client = { socket, code: ticket.code, guestHash: ticket.guestHash, seatId: result.value, lastPong: now() }
+          clients.add(client); clearTimeout(authTimeout); broadcast(result.room)
+        })().catch(error => { report(error); socket.close(1011, 'Room connection unavailable') })
+      })
+      socket.on('pong', () => {
+        if (!client) return
+        client.lastPong = now()
+        const connected = client
+        void store.transaction(connected.code, room => { const member = memberFor(room, connected.guestHash); if (member) { member.lastSeenAt = now(); member.disconnectedAt = undefined; room.expiresAt = now() + (room.game ? RESUME_MS : 30 * 60_000) } }).catch(report)
+      })
+      socket.on('close', () => {
+        clearTimeout(authTimeout)
+        if (!client) return
+        const disconnected = client; clients.delete(disconnected)
+        if ([...clients].some(other => other.code === disconnected.code && other.seatId === disconnected.seatId)) return
+        void store.transaction(disconnected.code, room => {
+          const member = memberFor(room, disconnected.guestHash)
+          if (member) { member.disconnectedAt = now(); room.humanSpeakingIds = room.humanSpeakingIds.filter(id => id !== member.id); if (room.humanCaptions) delete room.humanCaptions[member.id]; room.revision += 1 }
+        }).then(result => { if (result) broadcast(result.room) }).catch(report)
+      })
+      socket.on('error', report)
+    })
+  }
+  async function close() {
+    closed = true; if (timer) clearInterval(timer)
+    for (const work of pending.values()) work.controller.abort(); pending.clear()
+    for (const client of clients) client.socket.terminate(); clients.clear()
+    if (attachedServer && upgradeHandler) attachedServer.off('upgrade', upgradeHandler)
+    webSockets?.close(); await store.close()
+  }
+  return {
+    router, store, start, tick, close, attachWebSockets, authorize, handleVoiceEvent, degradeRoom, costLedger, reserveCost, settleCost,
+    reserveVoiceCost: async (code: string, gameId: string, maximumMicros: number, reference: string) => {
+      const reservation = await reserveCost(normalizeCode(code), gameId, 'voice', maximumMicros, reference)
+      return reservation ? { reservationId: reservation.id } : null
+    },
+    settleVoiceCost: (code: string, gameId: string, id: string, chargedMicros?: number) => settleCost(normalizeCode(code), gameId, id, chargedMicros),
+    getBudget: async (code: string) => (await store.read(normalizeCode(code)))?.budget,
+    saveAgentRuntime: async (code: string, gameId: string, state: unknown, expectedCoordinatorEpoch?: number) => {
+      await store.transaction(code, room => { if (room.game?.id === gameId && (expectedCoordinatorEpoch === undefined || room.coordinatorEpoch === expectedCoordinatorEpoch)) room.agentRuntimeState = structuredClone(state) })
+    },
+  }
+}
+export type RoomService = ReturnType<typeof createRoomService>
