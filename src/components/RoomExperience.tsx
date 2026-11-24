@@ -317,6 +317,7 @@ export function RoomExperience(props: RoomExperienceProps) {
   const clock = useClock(snapshot?.room ?? null)
   useEffect(() => { setSelectedTarget('') }, [snapshot?.room.phaseId])
   useEffect(() => { setPrivateOpen(false); setRecordOpen(false); setLeaveOpen(false) }, [snapshot?.room.gameId])
+  useEffect(() => { if (snapshot?.room.code && typeof window.scrollTo === 'function') window.scrollTo({ top: 0, behavior: 'auto' }) }, [snapshot?.room.code, snapshot?.room.phaseId])
   if (!snapshot) return <Welcome {...props} />
   const { room, self } = snapshot
   const connected = connection === 'connected'
