@@ -2,22 +2,25 @@
 .creature-identity { display: flex; align-items: center; gap: 11px; padding: 10px; }
 .creature-mini { height: 68px; width: 68px; flex: 0 0 68px; border-radius: 9px; overflow: hidden; background: #d1dacc; }
 .creature-identity > div:nth-child(2) { flex: 1; min-width: 0; }
-.creature-eyebrow { display: block; font-size: 8px; letter-spacing: .12em; font-weight: 700; margin-bottom: 5px; }
+.creature-eyebrow { display: block; font-size: 12px; font-weight: 700; margin-bottom: 5px; }
 .creature-identity strong { display: block; font-family: Georgia, serif; font-size: 19px; font-weight: 400; line-height: 1.2; }
-.creature-identity small { display: block; margin-top: 5px; font-size: 10px; line-height: 1.4; color: #65705e; }
-.creature-shuffle { display: grid; place-items: center; flex: 0 0 34px; min-height: 44px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: inherit; }
+.creature-shuffle { display: grid; place-items: center; flex: 0 0 44px; min-height: 44px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: inherit; }
 .creature-shuffle:hover { background: #263c2910; }
 .creature-edit-toggle { width: 100%; min-height: 40px; display: flex; align-items: center; gap: 7px; border: 0; border-top: 1px solid #9e957d36; background: #e4dcc954; color: inherit; padding: 9px 12px; text-align: left; font-size: 12px; font-weight: 650; }
 .creature-edit-toggle > span { margin-left: auto; font-size: 17px; font-weight: 400; }
 .creature-editor { padding: 0 12px 15px; }
-.creature-preview { position: relative; height: 240px; margin: 0 -12px 16px; background: radial-gradient(ellipse at 50% 35%, #4a6663, #243539 76%); overflow: hidden; }
-.creature-preview-label { position: absolute; top: 12px; left: 12px; font-size: 8px; letter-spacing: .16em; color: #455044; pointer-events: none; }
-.creature-preview-hint { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); padding: 5px 9px; white-space: nowrap; border-radius: 20px; font-size: 9px; color: #edf4dc; background: #263d35e6; pointer-events: none; }
+.creature-preview { position: relative; height: 260px; margin: 0 -12px 16px; background: #cdd6c5; }
+.creature-preview .character-portrait:focus-visible { outline: 3px solid #924d37; outline-offset: -4px; }
+.portrait-controls { position: absolute; z-index: 1; right: 8px; bottom: 8px; display: flex; gap: 4px; }
+.portrait-controls button { display: grid; width: 44px; height: 44px; padding: 0; place-items: center; border: 1px solid #8c9f8b; border-radius: 5px; background: #263d35; color: #fff7e6; }
+.portrait-controls button:hover:not(:disabled) { background: #3e594a; }
+.portrait-controls button:focus-visible { outline: 2px solid #fff6dc; outline-offset: -4px; }
 .creature-editor fieldset + fieldset { margin-top: 15px; }
 .creature-editor legend { display: flex; width: 100%; justify-content: space-between; font-size: 12px; font-weight: 700; margin-bottom: 8px; }
 .creature-editor legend > span { font-weight: 400; color: #64705d; }
 .creature-options { display: flex; flex-wrap: wrap; gap: 5px; }
-.creature-options button { flex: 1 0 auto; min-height: 35px; padding: 7px 9px; border: 1px solid #89907c42; border-radius: 6px; background: transparent; color: inherit; font-size: 11px; }
+.creature-options button { flex: 1 0 auto; min-height: 42px; padding: 7px 9px; border: 1px solid #89907c80; border-radius: 5px; background: transparent; color: inherit; font-size: 12px; }
+.creature-options button:hover:not([aria-pressed="true"]):not(:disabled), .creature-edit-toggle:hover:not(:disabled) { background: #ded7c4; }
 .creature-options button[aria-pressed="true"] { background: #374c41; color: #fff3dd; border-color: #374c41; }
 .creature-colors { display: grid; grid-template-columns: repeat(8,minmax(0,1fr)); gap: 6px; }
 .creature-colors button { display: grid; place-items: center; min-width: 0; min-height: 32px; width: 100%; border: 2px solid transparent; border-radius: 50%; aspect-ratio: 1; padding: 0; box-shadow: inset 0 0 0 1px #00000020; }
@@ -48,7 +51,7 @@ body:has(.creature-dialog[open]) { overflow: hidden; }
   .creature-mini { width: 65px; height: 65px; flex-basis: 65px; }
   .creature-options button { min-height: 44px; font-size: 12px; }
   .creature-options { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .creature-editor fieldset:first-of-type .creature-options, .creature-editor fieldset:last-of-type .creature-options { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .creature-editor fieldset:first-of-type .creature-options { grid-template-columns: repeat(3,minmax(0,1fr)); }
   .creature-edit-toggle { min-height: 44px; }
   .creature-colors { grid-template-columns: repeat(4,44px); gap: 8px; }
   .creature-colors button { width: 44px; height: 44px; }

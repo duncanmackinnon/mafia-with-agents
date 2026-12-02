@@ -123,6 +123,7 @@ describe('Mafia room experience', () => {
     const input = props(null)
     input.audio.available = false
     render(<RoomExperience {...input} />)
+    expect(screen.getByRole('button', { name: /6 seats 2 Mafia/ })).toBeTruthy()
     fireEvent.change(screen.getByLabelText('What should we call you?'), { target: { value: 'Duncan' } })
     fireEvent.click(screen.getByRole('button', { name: /12 seats/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Create my room' }))
@@ -136,6 +137,27 @@ describe('Mafia room experience', () => {
     expect((screen.getByLabelText('Your room code') as HTMLInputElement).value).toBe('ALIBI7')
     fireEvent.click(screen.getByRole('button', { name: 'Take my seat' }))
     expect(input.onJoin).toHaveBeenCalledWith({ name: 'Jo', avatarId: expect.stringMatching(/^cr1-/), code: 'ALIBI7' })
+  })
+
+  it('lets an invited player switch to a twelve-seat solo practice without a room code or voice', () => {
+    const input = props(null)
+    render(<RoomExperience {...input} inviteCode="ALIBI7" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Practice' }))
+    expect(screen.queryByLabelText('Your room code')).toBeNull()
+    fireEvent.change(screen.getByLabelText('What should we call you?'), { target: { value: 'Jo' } })
+    fireEvent.click(screen.getByRole('button', { name: /12 seats/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Start solo practice' }))
+    expect(input.onCreate).toHaveBeenCalledWith(expect.objectContaining({ name: 'Jo', playerCount: 12, mode: 'practice', voiceEnabled: false }))
+  })
+
+  it('offers playback but no microphone controls when the browser runs the room', () => {
+    render(<RoomExperience {...props()} localRoom />)
+    expect(screen.getByRole('button', { name: 'Mute room audio' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Unmute microphone' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Audio settings' }))
+    const settings = screen.getByRole('dialog', { name: 'Audio settings' })
+    expect(within(settings).getByText('Computer voices')).toBeTruthy()
+    expect(within(settings).queryByRole('checkbox', { name: /Push to talk/ })).toBeNull()
   })
 
   it('identifies only the viewer as you and reveals their role only in the private dialog', () => {
@@ -204,7 +226,7 @@ describe('Mafia room experience', () => {
     expect(input.onCommand).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Vote for Bob' }))
     expect(input.onCommand).toHaveBeenCalledWith({ type: 'vote', payload: { targetId: 'bob' } })
-    expect(screen.queryByText('Your vote is in.')).toBeNull()
+    expect(screen.queryByText('Vote sealed')).toBeNull()
   })
 
   it('does not expose submission counts during private night actions', () => {
@@ -212,8 +234,8 @@ describe('Mafia room experience', () => {
     state.room.voteSubmissionCount = 3
     state.self.submitted = true
     render(<RoomExperience {...props(state)} />)
-    expect(screen.getByText('Your choice is sealed.')).toBeTruthy()
-    expect(screen.queryByText(/3 VOTES SEALED/)).toBeNull()
+    expect(screen.getByText('Night action sealed')).toBeTruthy()
+    expect(screen.queryByText(/3 votes sealed/i)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Select Bob' })).toBeNull()
   })
 
@@ -232,7 +254,7 @@ describe('Mafia room experience', () => {
     input.audio.connecting = true
     render(<RoomExperience {...input} />)
     expect(screen.getByText('Reconnecting audio…')).toBeTruthy()
-    expect(screen.getByText('AT THE TABLE')).toBeTruthy()
+    expect(screen.getByText('CONNECTED')).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Unmute microphone' })).toBeNull()
   })
 
@@ -273,7 +295,7 @@ describe('Mafia room experience', () => {
     render(<RoomExperience {...input} connection="reconnecting" />)
     expect(screen.getByRole('article', { name: 'Bob' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Select Bob' })).toBeNull()
-    expect((screen.getByRole('button', { name: 'Choose a suspect' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: 'Select a player' }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByText(/Your seat is saved/)).toBeTruthy()
   })
 })

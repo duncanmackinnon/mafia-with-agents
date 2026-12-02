@@ -9,6 +9,8 @@ export function eventView(event: MatchEvent): PublicEvent {
     id: event.id, sequence: event.sequence, round: event.round, phase: event.phase,
     speakerId: event.speakerId, speaker: event.speaker, text: event.text, kind: event.kind,
     createdAt: event.createdAt, ...(event.interrupted ? { interrupted: true } : {}),
+    ...(event.audience === 'public' && event.phase === 'vote' && event.kind === 'system' && event.revealedBallots
+      ? { revealedBallots: event.revealedBallots.map((ballot) => ({ ...ballot })) } : {}),
   }
 }
 export function publicSeats(room: StoredRoom, now: number): PublicSeat[] {
@@ -87,6 +89,10 @@ export function projectAgentObservation(room: StoredRoom, seatId: string, now: n
   const privateEvents = actor.role === 'mafia' && actor.alive ? game.events.filter(event => Array.isArray(event.audience) && event.audience.includes(seatId)) : []
   const privateVersion = privateEvents.length + Object.keys(actor.knowledge).length
   const observationVersion = game.publicSequence * 100_000 + privateVersion
+  const publicEvents = game.events.filter(event => event.audience === 'public')
+  const recent = publicEvents.slice(-100)
+  const oldestRecentSequence = recent[0]?.sequence ?? 0
+  const olderBallots = publicEvents.filter(event => event.sequence < oldestRecentSequence && event.revealedBallots).slice(-12)
   const legalActions: AgentObservation['legalActions'] = [{ type: 'pass', targetIds: [] }]
   if (actor.alive && game.phase === 'discussion') legalActions.unshift({ type: 'speak', targetIds: [] })
   if (actor.alive && game.phase === 'vote' && !(seatId in game.ballots)) legalActions.unshift({ type: 'vote', targetIds: legalMatchTargets(game, seatId, 'vote') })
@@ -94,7 +100,7 @@ export function projectAgentObservation(room: StoredRoom, seatId: string, now: n
   return {
     roomId: room.id, gameId: game.id, phaseId: game.phaseId, decisionWindowId: `${game.phaseId}:${seatId}`,
     observationVersion, seatId, round: game.round, phase: game.phase, deadline: game.deadline,
-    players: publicSeats(room, now), publicEvents: game.events.filter(event => event.audience === 'public').slice(-100).map(eventView),
+    players: publicSeats(room, now), publicEvents: [...olderBallots, ...recent].map(eventView),
     ownKnowledge: {
       role: actor.role, investigations: { ...actor.knowledge },
       mafiaPartnerIds: actor.role === 'mafia' ? game.players.filter(player => player.role === 'mafia' && player.id !== seatId).map(player => player.id) : [],

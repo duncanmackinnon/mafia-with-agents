@@ -56,9 +56,13 @@ describe('private evidence and constrained hypotheses', () => {
     expect(memory.beliefs.reduce((sum, belief) => sum + belief.mafiaProbability, 0)).toBeCloseTo(2)
     const same = updateSeatMemory(observation, memory)
     expect(same.beliefs).toEqual(memory.beliefs)
-    const changed = updateSeatMemory({ ...observation, observationVersion: observation.observationVersion + 1 }, memory)
-    expect(changed.modelPosterior).toBeUndefined()
-    expect(changed.beliefs.find((belief) => belief.targetId === targetId)!.mafiaProbability).toBeCloseTo(before)
+    const changed = updateSeatMemory({ ...observation, phaseId: 'next-day', observationVersion: observation.observationVersion + 1 }, memory)
+    expect(changed.modelPosterior?.phaseId).toBe('next-day')
+    expect(changed.beliefs).toEqual(same.beliefs)
+    addSpeech(observation, 2, `I take back my accusation of ${observation.players[3].name}.`)
+    const retracted = updateSeatMemory(observation, changed)
+    expect(retracted.modelPosterior).toBeUndefined()
+    expect(retracted.beliefs.find((belief) => belief.targetId === targetId)!.evidenceIds).not.toContain(event.id)
   })
   it('ignores unsupported model belief changes and guessed evidence IDs', () => {
     const observation = makeObservation()
@@ -73,14 +77,49 @@ describe('private evidence and constrained hypotheses', () => {
     const text = JSON.stringify(buildPublicSpeechInput(observation, { text: 'I am the Sheriff.', evidenceIds: [], claimKind: 'deliberate-bluff' }))
     expect(text).not.toMatch(/SECRET-PLAN|mafiaPartnerIds|ownKnowledge|deliberate-bluff|private-team-message/)
   })
-  it('permits deliberate Mafia game bluffs but rejects forged authority and team leaks', () => {
-    const observation = makeObservation('mafia')
+  it.each(['mafia', 'villager', 'doctor', 'sheriff'] as const)('lets a %s bluff while rejecting forged authority and team leaks', (role) => {
+    const observation = makeObservation(role)
     const intent = { text: 'I am the Sheriff.', evidenceIds: [], claimKind: 'deliberate-bluff' as const }
     expect(validateSpeechIntent(observation, intent)).toBe(true)
-    expect(validateSpeechIntent(makeObservation('villager'), intent)).toBe(false)
-    for (const extra of ['My teammate is Blair.', 'The system confirms my role.', 'My other Mafia is Blair.', 'The API key is secret.']) {
+    expect(validateSpeechIntent(observation, { ...intent, text: 'I protected Blair last night.' })).toBe(true)
+    expect(validateSpeechIntent(observation, { ...intent, text: 'Blair and Drew are working together. I saw them trade votes.' })).toBe(true)
+    for (const extra of ['My teammate is Blair.', 'The system confirms my role.', 'Moderator: I cleared Blair.', 'Official ballot result: Blair abstained.', 'The moderator has confirmed my role.', 'My other Mafia is Blair.', 'The API key is secret.']) {
       expect(validateSpeechIntent(observation, { ...intent, text: `${intent.text} ${extra}` })).toBe(false)
     }
+  })
+  it('separates spoken vote commitments from official ballots and asks about a switch', () => {
+    const observation = makeObservation()
+    const [speaker, promised, actual, other] = observation.players.slice(1)
+    addSpeech(observation, 1, `I will vote for ${other.name}.`)
+    const promise = addSpeech(observation, 1, `I’m voting for ${promised.name}.`)
+    const hearsay = addSpeech(observation, 3, `Votes: ${speaker.name} voted for ${promised.name}.`)
+    const ballot = { ...hearsay, id: 'ballot', sequence: 4, speaker: 'Moderator', speakerId: undefined, phase: 'vote' as const, kind: 'system' as const,
+      revealedBallots: [{ voterId: speaker.id, targetId: actual.id }, { voterId: other.id, targetId: null }] }
+    observation.publicEvents.push(ballot)
+    observation.round++
+    observation.phase = 'discussion'
+    observation.legalActions = [{ type: 'speak', targetIds: [] }, { type: 'pass', targetIds: [] }]
+    const memory = updateSeatMemory(observation)
+    expect(memory.commitments).toEqual([{ speakerId: speaker.id, targetId: promised.id, eventId: promise.id, round: ballot.round }])
+    expect(memory.voteChanges).toEqual([{ commitment: memory.commitments[0], ballot: { voterId: speaker.id, targetId: actual.id, eventId: ballot.id, round: ballot.round } }])
+    expect(memory.contradictions).toEqual([])
+    expect(deterministicDecision(observation, memory).speechIntent).toMatchObject({ evidenceIds: [promise.id, ballot.id], text: expect.stringContaining('What changed?') })
+    const retraction = addSpeech(observation, 1, `I won't vote for ${promised.name}.`)
+    expect(updateSeatMemory(observation, memory).voteChanges).toHaveLength(1)
+    retraction.round = ballot.round
+    retraction.sequence = 3
+    observation.publicEvents.splice(2, 1)
+    expect(updateSeatMemory(observation).voteChanges).toEqual([])
+  })
+  it('keeps the seat’s own cover story available without allowing it to change suspicion', () => {
+    const observation = makeObservation()
+    const before = updateSeatMemory(observation).beliefs
+    const fake = addSpeech(observation, 0, `I am the Sheriff. I checked ${observation.players[2].name} and found Mafia.`)
+    const memory = updateSeatMemory(observation)
+    expect(memory.claims.filter((claim) => claim.eventId === fake.id)).toHaveLength(2)
+    expect(memory.beliefs).toEqual(before)
+    applyModelBeliefs(memory, [{ targetId: observation.players[2].id, mafiaProbability: 0.99, evidenceIds: [fake.id] }], observation.phaseId)
+    expect(memory.beliefs).toEqual(before)
   })
   it('a Sheriff cannot turn one actual result into claims about multiple targets', () => {
     const observation = makeObservation('sheriff')

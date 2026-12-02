@@ -1,3 +1,5 @@
-# Mafia — Voice-Agent Game
+# Mafia with Agents
 
-Mafia is a responsive, voice-first Mafia game that seats one human against five AI characters. A deterministic rules engine governs hidden roles, legal night actions, Sheriff and Doctor outcomes, voting, eliminations, and victory, while each opponent is assembled at runtime from seeded personality and negotiation traits. In agentic mode, one shared ElevenLabs Agent template receives isolated role-scoped prompts, automatic provider-diverse LLM routing, and a distinct character voice for each seat. Spoken onboarding guides the player from the rules to their private role and first decisions; microphone or typed input supports discussion, and reproducible seeds make the deterministic demo and agent assignments easier to test.
+Mafia with Agents is a social deduction game for private tables of six or twelve. Friends join by invitation and computer players fill open seats. The server deals roles, resolves simultaneous night actions, and counts sealed votes. Players can customize their 3D creatures and play in text without provider credentials. A configured deployment can add shared voice through LiveKit and ElevenLabs, plus model-driven computer players.
+
+The screenshots in this directory show the original single-player prototype. See the [project README](../README.md) for the current game and local setup.

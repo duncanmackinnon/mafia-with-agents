@@ -31,7 +31,7 @@ const actionSchema = z.discriminatedUnion('type', [
   ...(['start', 'acknowledge', 'advance', 'rematch', 'leave'] as const).map(type => z.object({ type: z.literal(type), payload: z.undefined().optional() })),
   ...(['vote', 'night'] as const).map(type => z.object({ type: z.literal(type), payload: z.object({ targetId: z.string().min(1).max(100) }).strict() })),
   ...(['statement', 'mafia-chat'] as const).map(type => z.object({ type: z.literal(type), payload: z.object({ text: z.string().trim().min(1).max(1200) }).strict() })),
-] as [z.ZodDiscriminatedUnionOption<'type'>, ...z.ZodDiscriminatedUnionOption<'type'>[]])
+])
 const commandSchema = z.object({ commandId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/), gameId: z.string().max(100).nullable(), phaseId: z.string().min(1).max(150) }).and(actionSchema)
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const normalizeCode = (value: string) => value.trim().toUpperCase()

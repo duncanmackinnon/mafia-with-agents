@@ -1,5 +1,6 @@
 import type { AgentObservation, PublicEvent } from '../../src/shared/rooms.js'
 import type { Role } from '../../src/domain/types.js'
+import { MATCH_MAFIA_COUNT } from '../../src/domain/multiplayerEngine.js'
 
 export interface Claim {
   eventId: string
@@ -8,8 +9,13 @@ export interface Claim {
   kind: 'accuse' | 'support' | 'role' | 'investigate' | 'retract' | 'vote'
   role?: Role
   result?: 'mafia' | 'not-mafia'
+  commitment?: boolean
   strength: number
 }
+
+interface VoteCommitment { speakerId: string; targetId: string; eventId: string; round: number }
+interface BallotRecord { voterId: string; targetId: string | null; eventId: string; round: number }
+interface VoteChange { commitment: VoteCommitment; ballot: BallotRecord }
 
 export interface SeatMemory {
   gameId: string
@@ -19,7 +25,9 @@ export interface SeatMemory {
   claims: Claim[]
   beliefs: { targetId: string; mafiaProbability: number; evidenceIds: string[] }[]
   contradictions: { speakerId: string; evidenceIds: string[] }[]
-  commitments: { speakerId: string; targetId: string; eventId: string }[]
+  commitments: VoteCommitment[]
+  ballots: BallotRecord[]
+  voteChanges: VoteChange[]
   worlds: { mafiaIds: string[]; weight: number }[]
   modelPosterior?: { phaseId: string; observationVersion: number; beliefs: SeatMemory['beliefs'] }
 }
@@ -39,16 +47,18 @@ export function extractPublicClaims(observation: AgentObservation, events = obse
   for (const event of events) {
     if (!event.speakerId || event.kind !== 'speech') continue
     const text = stripQuoted(event.text)
-    const role = text.match(/\bI(?: am| was|'m|’m) (?:the |a )?(mafia|sheriff|doctor|villager)\b/i)?.[1]?.toLowerCase() as Role | undefined
-    if (role) claims.push({ eventId: event.id, speakerId: event.speakerId, kind: 'role', role, strength: 0 })
     const clauses = text.match(/[^.!?;\n]+[.!?;\n]?/g) ?? []
+    for (const clause of clauses) {
+      const role = clause.trim().match(/^I(?: am| was|'m|’m) (?:the |a )?(mafia|sheriff|doctor|villager)\b/i)?.[1]?.toLowerCase() as Role | undefined
+      if (role && !clause.trim().endsWith('?') && !/\b(?:if|unless)\b/i.test(clause)) claims.push({ eventId: event.id, speakerId: event.speakerId, kind: 'role', role, strength: 0 })
+    }
     for (const target of observation.players) {
       if (target.id === event.speakerId) continue
       for (const clause of clauses) {
         if (!mentions(clause, target.name) || clause.trim().endsWith('?')) continue
         // A report about someone else's words is not an assertion by this speaker.
         if (/\b(?:said|says|asked|quoted|claims that|heard that)\b/i.test(clause)) continue
-        if (/\b(?:retract|withdraw|take back|changed my mind|no longer suspect)\b/i.test(clause)) {
+        if (/\b(?:retract|withdraw|take back|changed my mind|no longer suspect|won't vote for|won’t vote for|will not vote for)\b/i.test(clause)) {
           claims.push({ eventId: event.id, speakerId: event.speakerId, targetId: target.id, kind: 'retract', strength: 0 })
           continue
         }
@@ -57,8 +67,14 @@ export function extractPublicClaims(observation: AgentObservation, events = obse
           claims.push({ eventId: event.id, speakerId: event.speakerId, targetId: target.id, kind: 'investigate', result: clear || /\b(?:town|clear)\b/i.test(clause) ? 'not-mafia' : 'mafia', strength: 1.1 })
           continue
         }
-        if (/\bI (?:will |am going to )?vote(?:d)?(?: for)?\b/i.test(clause)) {
-          claims.push({ eventId: event.id, speakerId: event.speakerId, targetId: target.id, kind: 'vote', strength: 0.15 })
+        const vote = clause.match(/\bI(?: ((?:(?:will|am going to|plan to) )?vote|voted)|(?:'m|’m| am) (voting))(?: for)?\b(.*)/i)
+        if (vote) {
+          const named = observation.players.filter((player) => player.id !== event.speakerId && mentions(vote[3], player.name))
+          if (named.length === 1 && named[0].id === target.id) {
+            const commitment = !event.interrupted && vote[1]?.toLowerCase() !== 'voted'
+              && !/\b(?:if|unless|might|maybe|probably|or)\b/i.test(clause)
+            claims.push({ eventId: event.id, speakerId: event.speakerId, targetId: target.id, kind: 'vote', commitment, strength: 0.15 })
+          }
           continue
         }
         if (clear || /\b(?:I trust|I believe|I defend|I support)\b/i.test(clause)) {
@@ -88,13 +104,37 @@ function combinations(values: string[], count: number) {
 }
 
 /** Pure rebuild makes corrected/interrupted event text remove its old influence. */
-export function updateSeatMemory(observation: AgentObservation, previous?: SeatMemory): SeatMemory {
+function voteHistory(events: PublicEvent[], claims: Claim[]) {
+  const byId = new Map(events.map((event) => [event.id, event]))
+  const latestBySeatAndRound = new Map<string, VoteCommitment>()
+  for (const claim of claims) {
+    if (!claim.targetId || (!claim.commitment && claim.kind !== 'retract')) continue
+    const event = byId.get(claim.eventId)!
+    if (event.phase !== 'discussion') continue
+    const key = `${event.round}:${claim.speakerId}`
+    if (claim.kind === 'retract') {
+      if (latestBySeatAndRound.get(key)?.targetId === claim.targetId) latestBySeatAndRound.delete(key)
+    } else latestBySeatAndRound.set(key, { speakerId: claim.speakerId, targetId: claim.targetId, eventId: event.id, round: event.round })
+  }
+  const ballots = events.flatMap((event) => event.kind === 'system' && event.phase === 'vote' && !event.speakerId
+    ? (event.revealedBallots ?? []).map((ballot) => ({ ...ballot, eventId: event.id, round: event.round })) : [])
+  const voteChanges = ballots.flatMap((ballot): VoteChange[] => {
+    const commitment = latestBySeatAndRound.get(`${ballot.round}:${ballot.voterId}`)
+    return commitment && commitment.targetId !== ballot.targetId ? [{ commitment, ballot }] : []
+  })
+  return { commitments: [...latestBySeatAndRound.values()], ballots, voteChanges }
+}
+
+export function updateSeatMemory(observation: AgentObservation, previous?: SeatMemory, suggestions: SeatMemory['beliefs'] = []): SeatMemory {
   if (previous && (previous.gameId !== observation.gameId || previous.seatId !== observation.seatId)) {
     throw new Error('Private memory belongs to a different seat or game.')
   }
   const merged = new Map((previous?.events ?? []).map((event) => [event.id, event]))
   for (const event of observation.publicEvents) merged.set(event.id, structuredClone(event))
-  const events = [...merged.values()].sort((a, b) => a.sequence - b.sequence).slice(-256)
+  const ordered = [...merged.values()].sort((a, b) => a.sequence - b.sequence)
+  const recent = ordered.slice(-256)
+  const olderBallots = ordered.slice(0, -256).filter((event) => event.revealedBallots).slice(-12)
+  const events = [...olderBallots, ...recent]
   const allClaims = extractPublicClaims(observation, events)
   const claims: Claim[] = []
   // Retractions invalidate the same speaker's old accusations/results, not other speakers.
@@ -137,7 +177,7 @@ export function updateSeatMemory(observation: AgentObservation, previous?: SeatM
   contradictions.forEach((contradiction) => add(contradiction.speakerId, 2, contradiction.evidenceIds))
   const dedupe = new Set<string>()
   for (const claim of claims) {
-    if (!claim.targetId || claim.kind === 'retract') continue
+    if (!claim.targetId || claim.kind === 'retract' || claim.speakerId === observation.seatId) continue
     const signature = `${claim.speakerId}:${claim.targetId}:${claim.kind}:${claim.result ?? ''}`
     if (dedupe.has(signature)) continue
     dedupe.add(signature)
@@ -152,7 +192,7 @@ export function updateSeatMemory(observation: AgentObservation, previous?: SeatM
       add(claim.speakerId, 2.5, [claim.eventId])
     }
   }
-  const totalMafia = observation.players.length >= 12 ? 3 : observation.players.length >= 6 ? 2 : 1
+  const totalMafia = observation.players.length >= 12 ? MATCH_MAFIA_COUNT[12] : observation.players.length >= 6 ? MATCH_MAFIA_COUNT[6] : 1
   const knownMafia = [...certain].filter(([, mafia]) => mafia).map(([id]) => id)
   const unknown = observation.players.map((player) => player.id).filter((id) => !certain.has(id)).sort()
   const choices = combinations(unknown, totalMafia - knownMafia.length)
@@ -172,11 +212,27 @@ export function updateSeatMemory(observation: AgentObservation, previous?: SeatM
       : worlds.reduce((sum, world) => sum + (world.mafiaIds.includes(player.id) ? world.weight : 0), 0),
     evidenceIds: [...(evidence.get(player.id) ?? [])],
   }))
-  const commitments = claims.filter((claim) => claim.kind === 'vote' && claim.targetId).map((claim) => ({ speakerId: claim.speakerId, targetId: claim.targetId!, eventId: claim.eventId }))
-  const memory: SeatMemory = { gameId: observation.gameId, seatId: observation.seatId, observationVersion: observation.observationVersion, events, claims, beliefs, contradictions, commitments, worlds }
-  if (previous?.modelPosterior?.phaseId === observation.phaseId && previous.modelPosterior.observationVersion === observation.observationVersion) {
-    applyModelBeliefs(memory, previous.modelPosterior.beliefs, observation.phaseId)
+  const memory: SeatMemory = { gameId: observation.gameId, seatId: observation.seatId, observationVersion: observation.observationVersion, events, claims, beliefs, contradictions, ...voteHistory(events, allClaims), worlds }
+  const retained = new Map<string, SeatMemory['beliefs'][number]>()
+  if (previous?.modelPosterior) {
+    const eventsById = new Map(events.map((event) => [event.id, event]))
+    const previousEvents = new Map(previous.events.map((event) => [event.id, event]))
+    const activeClaimCounts = (claims: Claim[]) => {
+      const counts = new Map<string, number>()
+      for (const claim of claims) if (claim.kind !== 'retract') counts.set(claim.eventId, (counts.get(claim.eventId) ?? 0) + 1)
+      return counts
+    }
+    const active = activeClaimCounts(claims), priorActive = activeClaimCounts(previous.claims)
+    for (const belief of previous.modelPosterior.beliefs) {
+      if (belief.evidenceIds.every((id) => {
+        const event = eventsById.get(id), before = previousEvents.get(id)
+        return event && before && event.text === before.text && event.interrupted === before.interrupted
+          && (active.get(id) ?? 0) >= (priorActive.get(id) ?? 0)
+      })) retained.set(belief.targetId, belief)
+    }
   }
+  for (const belief of suggestions) retained.set(belief.targetId, belief)
+  if (retained.size) applyModelBeliefs(memory, [...retained.values()], observation.phaseId)
   return memory
 }
 
@@ -185,7 +241,7 @@ export function applyModelBeliefs(memory: SeatMemory, suggestions: SeatMemory['b
   const influences = suggestions.flatMap((suggestion) => {
     const prior = memory.beliefs.find((belief) => belief.targetId === suggestion.targetId)
     if (!prior || prior.mafiaProbability <= 0 || prior.mafiaProbability >= 1 || !suggestion.evidenceIds.length) return []
-    if (suggestion.evidenceIds.some((id) => !memory.events.some((event) => event.id === id))) return []
+    if (suggestion.evidenceIds.some((id) => !memory.events.some((event) => event.id === id && event.speakerId !== memory.seatId))) return []
     const bounded = Math.max(0.02, Math.min(0.98, suggestion.mafiaProbability))
     const priorOdds = Math.log(prior.mafiaProbability / (1 - prior.mafiaProbability))
     const change = Math.log(bounded / (1 - bounded)) - priorOdds
@@ -195,12 +251,12 @@ export function applyModelBeliefs(memory: SeatMemory, suggestions: SeatMemory['b
   for (const world of memory.worlds) world.weight *= Math.exp(influences.reduce((sum, item) => sum + (world.mafiaIds.includes(item.targetId) ? item.change : 0), 0))
   const total = memory.worlds.reduce((sum, world) => sum + world.weight, 0)
   for (const world of memory.worlds) world.weight /= total
-  memory.beliefs = memory.beliefs.map((belief) => ({
+  memory.beliefs = memory.beliefs.map((belief) => belief.mafiaProbability === 0 || belief.mafiaProbability === 1 ? belief : ({
     ...belief,
     mafiaProbability: memory.worlds.reduce((sum, world) => sum + (world.mafiaIds.includes(belief.targetId) ? world.weight : 0), 0),
     evidenceIds: [...new Set([...belief.evidenceIds, ...(influences.find((item) => item.targetId === belief.targetId)?.evidenceIds ?? [])])],
   }))
-  memory.modelPosterior = { phaseId, observationVersion: memory.observationVersion, beliefs: structuredClone(suggestions) }
+  memory.modelPosterior = { phaseId, observationVersion: memory.observationVersion, beliefs: influences.map(({ targetId, mafiaProbability, evidenceIds }) => ({ targetId, mafiaProbability, evidenceIds: [...evidenceIds] })) }
 }
 
 export function entropy(probability: number) {

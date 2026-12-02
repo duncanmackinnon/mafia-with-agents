@@ -1,7 +1,8 @@
 node_modules/
 dist/
 .env
-.env.local
+.env.*
+!.env.example
 *.log
 .DS_Store
 coverage/
@@ -9,6 +10,7 @@ coverage/
 graphify-out/
 .vercel/
 .venv-voice/
+.venv/
 test-results/
 playwright-report/
 __pycache__/

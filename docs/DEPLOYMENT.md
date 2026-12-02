@@ -18,7 +18,7 @@ No Render, Postgres, or LiveKit deployment was provisioned during implementation
 
 Database schema initialization is transactional, serialized by an advisory lock. Rooms, commands, pending work and budget state are in a private JSONB row; each mutation uses a row lock and version check. Coordinator leases fence stale jobs. Treat the database and backups as sensitive: they include secret roles and guest token hashes. Do not expose the database to browser clients.
 
-`docker-compose.test.yml` is an optional disposable local Postgres 17 instance at 127.0.0.1:55432. It requires a running Docker daemon. Use its explicit test credentials only for this local instance. A local memory-store test does not validate Postgres operational behavior.
+`docker-compose.test.yml` defines a disposable Postgres 17 instance and requires a running Docker daemon. Set `TEST_DATABASE_URL` to `postgres://mafia_test:local_disposable_test_only@127.0.0.1:55432/mafia_test` for the integration test. Use these credentials only for this local instance.
 
 ## 2. Advanced strategy
 
@@ -66,4 +66,4 @@ Turn off a capability's flag in Render, redeploy, and keep the frontend on the s
 
 The coordinator verifies its ElevenLabs catalog at startup when shared voice is enabled. Eleven distinct available voices are assigned in stable character order and persisted with the match. Optionally set `ELEVENLABS_CHARACTER_VOICE_IDS` to eleven comma-separated account voice IDs in `ALL_PERSONAS` order to curate the cast. An incomplete or unavailable pinned cast fails validation instead of assigning one fallback voice to every agent.
 
-CI (`.github/workflows/ci.yml`) starts a disposable Postgres17 service and sets `TEST_DATABASE_URL`. This runs the real adapter test for row-lock spending, ticket consumption, rollback, lease fencing and re-opening private state after a store restart. Local runs skip that one test unless an explicit disposable `TEST_DATABASE_URL` is supplied. The workflow has been added; a remote CI execution still needs to be observed.
+CI (`.github/workflows/ci.yml`) starts a disposable Postgres 17 service and sets `TEST_DATABASE_URL`. The integration test exercises row-lock spending, ticket consumption, rollback, lease fencing and re-opening private state after a store restart. Local runs skip that test unless `TEST_DATABASE_URL` is set.

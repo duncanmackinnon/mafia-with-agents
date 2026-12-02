@@ -1,9 +1,9 @@
 import * as THREE from 'three'
 import { CREATURE_COLORS, encodeCreature, normalizeCreature, type CreatureGenome } from '../../shared/creatures'
 
-type CreatureModel = { group: THREE.Group; eyes: THREE.Group[]; centerY: number; height: number; width: number }
+type CreatureModel = { group: THREE.Group; centerY: number; height: number; width: number }
 type Studio = { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.OrthographicCamera; floor: THREE.Mesh; current?: THREE.Group }
-export interface CreaturePose { yaw: number; pitch: number; time?: number }
+export interface CreaturePose { yaw: number; pitch: number }
 
 const sphere = new THREE.SphereGeometry(1, 32, 24)
 const cone = new THREE.ConeGeometry(1, 1, 28)
@@ -60,8 +60,7 @@ function star(group: THREE.Group, color: string, x: number, y: number, z: number
   group.add(mesh)
 }
 
-function addFace(group: THREE.Group, genome: CreatureGenome, front: number, faceY: number): THREE.Group[] {
-  const eyeGroups: THREE.Group[] = []
+function addFace(group: THREE.Group, genome: CreatureGenome, front: number, faceY: number) {
   for (const side of [-1, 1]) {
     const eye = new THREE.Group()
     eye.position.set(side * 0.245, faceY, front)
@@ -80,7 +79,6 @@ function addFace(group: THREE.Group, genome: CreatureGenome, front: number, face
         shape(eye, '#ffffff', [look - 0.023, sleepy ? 0.018 : 0.053, 0.114], [0.022, 0.031, 0.013])
         if (!sleepy) shape(eye, '#ffffff', [look + 0.025, -0.04, 0.111], [0.011, 0.015, 0.009])
       }
-      eyeGroups.push(eye)
     }
     const browY = sleepy ? 0.215 : 0.30
     if (genome.eyes !== 3) curve(eye, '#5b4c53', [[-0.086, browY, 0], [0, browY + (side === 1 && genome.eyes === 2 ? 0.04 : 0.016), 0.015], [0.073, browY - 0.012, 0]], 0.017)
@@ -89,7 +87,6 @@ function addFace(group: THREE.Group, genome: CreatureGenome, front: number, face
   shape(group, '#e99491', [0.43, faceY - 0.20, front - 0.033], [0.10, 0.054, 0.024])
   curve(group, '#5b4148', [[-0.10, faceY - 0.285, front + 0.014], [0, faceY - 0.32, front + 0.034], [0.10, faceY - 0.28, front + 0.014]], 0.021)
   if (genome.eyes === 2) shape(group, '#e98f97', [0.055, faceY - 0.322, front + 0.034], [0.046, 0.039, 0.013])
-  return eyeGroups
 }
 
 function addAccessory(group: THREE.Group, genome: CreatureGenome) {
@@ -194,12 +191,12 @@ function createModel(input: CreatureGenome): CreatureModel {
     shape(group, body, [side * 0.32, -0.74, 0.18], [0.24, 0.16, 0.31])
     shape(group, accent, [side * 0.34, -0.675, 0.43], [0.09, 0.028, 0.055])
   }
-  const eyes = addFace(group, genome, front, faceY)
+  addFace(group, genome, front, faceY)
   addAccessory(group, genome)
   if (genome.variant % 3 === 0) for (let index = 0; index < 3; index++) shape(group, accent, [-0.17 + index * 0.135, faceY + 0.42, front * 0.65], [0.03, 0.045, 0.02])
   const bounds = new THREE.Box3().setFromObject(group)
   const size = bounds.getSize(new THREE.Vector3())
-  return { group, eyes, centerY: (bounds.max.y + bounds.min.y) / 2, height: size.y, width: Math.max(size.x, size.z) }
+  return { group, centerY: (bounds.max.y + bounds.min.y) / 2, height: size.y, width: Math.max(size.x, size.z) }
 }
 
 function disposeModel(model: CreatureModel) {
@@ -263,12 +260,7 @@ export function renderCreatureFrame(target: HTMLCanvasElement, genome: CreatureG
       if (environment.current) scene.remove(environment.current)
       scene.add(model.group); environment.current = model.group
     }
-    const time = pose.time ?? 0
-    model.group.rotation.set(pose.pitch, pose.yaw + (time ? Math.sin(time * 0.65) * 0.055 : 0), time ? Math.sin(time * 0.9) * 0.009 : 0)
-    model.group.position.y = time ? Math.sin(time * 1.45) * 0.018 : 0
-    const blinkPhase = (time + genome.variant * 0.037) % 5.7
-    const blink = time && blinkPhase < 0.15 ? Math.max(0.09, Math.abs(blinkPhase - 0.075) / 0.075) : 1
-    for (const eye of model.eyes) eye.scale.y = blink
+    model.group.rotation.set(pose.pitch, pose.yaw, 0)
     const aspect = sizeW / sizeH
     const viewHeight = Math.max(model.height * 1.22, model.width / aspect * 1.19)
     camera.left = -viewHeight * aspect / 2; camera.right = viewHeight * aspect / 2

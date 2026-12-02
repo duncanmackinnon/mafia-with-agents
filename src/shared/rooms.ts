@@ -15,6 +15,10 @@ export interface PublicSeat {
   controller: 'human' | 'agent' | 'proxy'
   revealedRole?: Role
 }
+export interface RevealedBallot {
+  voterId: string
+  targetId: string | null
+}
 export interface PublicEvent {
   id: string
   sequence: number
@@ -26,6 +30,7 @@ export interface PublicEvent {
   kind: 'speech' | 'system'
   createdAt: number
   interrupted?: boolean
+  revealedBallots?: RevealedBallot[]
 }
 export interface FloorState {
   utteranceId?: string

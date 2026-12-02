@@ -11,6 +11,7 @@ export function App() {
     pending={client.pending}
     error={client.error}
     audio={voice.audio}
+    localRoom={client.localRoom}
     inviteCode={new URLSearchParams(location.search).get('room') || ''}
     onCreate={client.create}
     onJoin={client.join}

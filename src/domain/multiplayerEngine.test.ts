@@ -42,10 +42,17 @@ describe('authoritative mixed-seat rules', () => {
     const game = night(); game.phase = 'vote'
     submitMatchAction(game, 'seat-0', 'vote', 'seat-4')
     submitMatchAction(game, 'seat-1', 'vote', 'seat-5')
+    expect(game.events.some((event) => event.revealedBallots)).toBe(false)
     expect(() => submitMatchAction(game, 'seat-0', 'vote', 'seat-5')).toThrow('already sealed')
     advanceMatch(game, 8000)
     expect(game.players.every(p => p.alive)).toBe(true)
     expect(game.revealedVotes).toHaveLength(2)
+    const record = game.events.find((event) => event.revealedBallots)
+    expect(record).toMatchObject({ audience: 'public', phase: 'vote', kind: 'system' })
+    expect(record?.revealedBallots).toEqual([
+      { voterId: 'seat-0', targetId: 'seat-4' }, { voterId: 'seat-1', targetId: 'seat-5' },
+      ...[2, 3, 4, 5].map((seat) => ({ voterId: `seat-${seat}`, targetId: null })),
+    ])
     expect(game.phase).toBe('verdict')
   })
   it('resolves simultaneous protection and investigation without leaking either into public events', () => {

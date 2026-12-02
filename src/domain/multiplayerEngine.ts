@@ -1,6 +1,7 @@
 /** Shared authoritative rules. Browser use is limited to the local fallback room coordinator. */
 import { hmacSha256Hex } from '../lib/sha256.js'
-import type { GamePhase, PersonalityProfile, Role, Winner } from './types.js'
+import type { GamePhase, PersonalityProfile, PlayerCount, Role, Winner } from './types.js'
+import type { RevealedBallot } from '../shared/rooms.js'
 
 export interface MatchSeat {
   id: string
@@ -29,6 +30,7 @@ export interface MatchEvent {
   kind: 'speech' | 'system'
   audience: 'public' | string[]
   interrupted?: boolean
+  revealedBallots?: RevealedBallot[]
 }
 export interface MultiplayerMatch {
   id: string
@@ -55,6 +57,7 @@ export class GameRuleError extends Error {
   constructor(public code: string, message: string) { super(message); this.name = 'GameRuleError' }
 }
 export const PHASE_SECONDS = { 'role-reveal': 30, night: 45, dawn: 8, vote: 30, verdict: 8 } as const
+export const MATCH_MAFIA_COUNT: Readonly<Record<PlayerCount, number>> = { 6: 2, 12: 3 }
 function keyedOrder(seed: string, purpose: string, value: string) {
   return hmacSha256Hex(seed, `${purpose}:${value}`)
 }
@@ -65,7 +68,7 @@ function duration(phase: GamePhase, count: number): number | null {
 }
 export function addMatchEvent(
   game: MultiplayerMatch, text: string, now: number,
-  options: { speakerId?: string; audience?: 'public' | string[]; kind?: 'speech' | 'system' } = {},
+  options: { speakerId?: string; audience?: 'public' | string[]; kind?: 'speech' | 'system'; revealedBallots?: RevealedBallot[] } = {},
 ): MatchEvent {
   const audience = options.audience ?? 'public'
   const sequence = audience === 'public' ? ++game.publicSequence : ++game.eventSequence
@@ -75,19 +78,21 @@ export function addMatchEvent(
     speakerId: options.speakerId,
     speaker: game.players.find(player => player.id === options.speakerId)?.name ?? 'Moderator',
     text, kind: options.kind ?? 'system', audience,
+    ...(options.revealedBallots ? { revealedBallots: options.revealedBallots } : {}),
   }
   game.events.push(event)
   return event
 }
 export function createMultiplayerMatch(config: { id: string; roleSeed: string; seats: MatchSeat[]; now: number }): MultiplayerMatch {
-  if (![6, 12].includes(config.seats.length) || new Set(config.seats.map(p => p.id)).size !== config.seats.length) {
+  const seatCount = config.seats.length
+  if ((seatCount !== 6 && seatCount !== 12) || new Set(config.seats.map(p => p.id)).size !== seatCount) {
     throw new GameRuleError('INVALID_SEATS', 'A game needs six or twelve unique seats.')
   }
   if (config.roleSeed.length < 32) throw new GameRuleError('INVALID_SEED', 'A private random role seed is required.')
   const roles: Role[] = [
-    ...Array.from({ length: config.seats.length === 12 ? 3 : 2 }, () => 'mafia' as const), 'sheriff', 'doctor',
+    ...Array.from({ length: MATCH_MAFIA_COUNT[seatCount] }, () => 'mafia' as const), 'sheriff', 'doctor',
   ]
-  while (roles.length < config.seats.length) roles.push('villager')
+  while (roles.length < seatCount) roles.push('villager')
   const shuffledSeats = [...config.seats].sort((a, b) => keyedOrder(config.roleSeed, 'deal', a.id).localeCompare(keyedOrder(config.roleSeed, 'deal', b.id)))
   const dealt = new Map(shuffledSeats.map((seat, index) => [seat.id, roles[index]]))
   const game: MultiplayerMatch = {
@@ -197,21 +202,22 @@ function resolveNight(game: MultiplayerMatch, now: number) {
 }
 function resolveVote(game: MultiplayerMatch, now: number) {
   const totals = new Map<string, number>()
+  const revealedBallots: RevealedBallot[] = []
   game.revealedVotes = []
   for (const player of game.players.filter(p => p.alive)) {
     const targetId = game.ballots[player.id]
     if (targetId && legalMatchTargets(game, player.id, 'vote').includes(targetId)) {
       game.revealedVotes.push({ voterId: player.id, targetId })
+      revealedBallots.push({ voterId: player.id, targetId })
       totals.set(targetId, (totals.get(targetId) ?? 0) + 1)
-    }
+    } else revealedBallots.push({ voterId: player.id, targetId: null })
   }
   const highest = Math.max(0, ...totals.values())
   const leaders = [...totals].filter(([, count]) => count === highest)
   const eliminated = leaders.length === 1 ? game.players.find(p => p.id === leaders[0][0]) : undefined
-  addMatchEvent(game, `Votes: ${game.players.filter(p => p.alive).map(p => {
-    const target = game.players.find(other => other.id === game.ballots[p.id])
-    return `${p.name} ${target ? `voted for ${target.name}` : 'abstained'}`
-  }).join('; ')}.`, now)
+  const names = new Map(game.players.map((player) => [player.id, player.name]))
+  const summary = revealedBallots.map(({ voterId, targetId }) => `${names.get(voterId)} ${targetId ? `voted for ${names.get(targetId)}` : 'abstained'}`)
+  addMatchEvent(game, `Votes: ${summary.join('; ')}.`, now, { revealedBallots })
   if (eliminated) { eliminated.alive = false; game.revealedIds.push(eliminated.id) }
   addMatchEvent(game, eliminated ? `${eliminated.name} is eliminated and revealed as ${eliminated.role}.` : 'No player has a unique winning total. Nobody is eliminated.', now)
   if (!finishIfWon(game, now)) enterPhase(game, 'verdict', now, 'The votes are revealed. Take a moment to compare them.')

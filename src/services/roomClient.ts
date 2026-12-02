@@ -93,12 +93,16 @@ export function useRoomClient() {
     if (!code) return
     if (isLocalRoomMode()) {
       setConnection('connecting')
+      let needsInitialSnapshot = true
       return subscribeLocalRoom(
         code,
         (incoming) => {
           accept(incoming)
           setConnection('connected')
-          setError('')
+          if (needsInitialSnapshot) {
+            needsInitialSnapshot = false
+            setError('')
+          }
         },
         (reason) => {
           lifecycleEpoch.current++; activeOperation.current++; busy.current = false; setPending(false)
@@ -129,6 +133,7 @@ export function useRoomClient() {
         if (target.protocol === 'http:') target.protocol = 'ws:'
         if (target.protocol === 'https:') target.protocol = 'wss:'
         const candidate = new WebSocket(target)
+        let authenticated = false
         socket = candidate
         connectionTimer = setTimeout(() => { if (!disposed && socket === candidate) candidate.close() }, 12_000)
         candidate.onopen = () => candidate.send(JSON.stringify({ type: 'auth', ticket: auth.ticket }))
@@ -138,7 +143,16 @@ export function useRoomClient() {
             const event = JSON.parse(String(message.data))
             if (event.type === 'error') { setError(event.error || 'The room connection was interrupted.'); return }
             const next = event.snapshot || (event.room && event.self ? event : null)
-            if (next) { clearTimeout(connectionTimer); accept(next); setConnection('connected'); setError(''); attempts = 0 }
+            if (next) {
+              accept(next)
+              if (!authenticated) {
+                authenticated = true
+                clearTimeout(connectionTimer)
+                setConnection('connected')
+                setError('')
+                attempts = 0
+              }
+            }
           } catch { /* Ignore malformed transport frames; only snapshots affect presentation. */ }
         }
         candidate.onclose = (event) => {
@@ -159,7 +173,7 @@ export function useRoomClient() {
             setError('')
             localStop = subscribeLocalRoom(
               code,
-              (incoming) => { accept(incoming); setConnection('connected'); setError('') },
+              (incoming) => accept(incoming),
               (reason) => {
                 lifecycleEpoch.current++; activeOperation.current++; busy.current = false; setPending(false)
                 setLocalRoomMode(false); rememberRoom(''); current.current = null; setSnapshot(null); setCode(''); setConnection('offline'); setError(reason)
@@ -236,7 +250,9 @@ export function useRoomClient() {
   const command = useCallback((action: RoomAction) => {
     const state = current.current
     if (!state || connection !== 'connected') return Promise.reject(new Error('Reconnect to your room before taking an action.'))
-    const request: RoomCommand = { ...action, commandId: crypto.randomUUID(), gameId: state.room.gameId, phaseId: state.room.phaseId }
+    // randomUUID is unavailable on HTTP LAN addresses, where getRandomValues still works.
+    const commandId = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+    const request: RoomCommand = { ...action, commandId, gameId: state.room.gameId, phaseId: state.room.phaseId }
     if (isLocalRoomMode()) {
       return perform(async () => fromLocalCall(() => applyLocalRoomCommand(state.room.code, request)))
     }
@@ -252,5 +268,5 @@ export function useRoomClient() {
     current.current = null; setSnapshot(null); setCode(''); setConnection('offline'); setError('')
   }, [command, connection])
 
-  return { snapshot, connection, pending, error, create, join, command, leave }
+  return { snapshot, connection, pending, error, localRoom: Boolean(snapshot) && isLocalRoomMode(), create, join, command, leave }
 }

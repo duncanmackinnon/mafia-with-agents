@@ -44,7 +44,7 @@ function targetScore(observation: AgentObservation, memory: SeatMemory, id: stri
     return belief * 10 + evidence * 0.03
   }
   const partner = observation.ownKnowledge.mafiaPartnerIds.includes(id)
-  const votes = new Set(memory.commitments.filter((claim) => claim.targetId === id && claim.speakerId !== observation.seatId).map((claim) => claim.speakerId)).size
+  const votes = new Set(memory.commitments.filter((claim) => claim.round === observation.round && claim.targetId === id && claim.speakerId !== observation.seatId).map((claim) => claim.speakerId)).size
   const accusations = new Set(memory.claims.filter((claim) => claim.targetId === id && ['accuse', 'investigate'].includes(claim.kind)).map((claim) => claim.speakerId)).size
   const livingPartners = observation.players.filter((player) => player.alive && observation.ownKnowledge.mafiaPartnerIds.includes(player.id)).length
   if (partner) {
@@ -102,11 +102,19 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
       ? `${latestChallenge.speaker}, an accusation does not establish my role. Compare my actual votes and claims with the alternative explanation. Which specific inconsistency makes your case stronger than that alternative?`
       : `${latestChallenge.speaker}, my position is provisional. I will change it for a contradictory vote or a testable result, not because an accusation gets repeated. Which part of my account should we test?`, evidenceIds: [latestChallenge.id], targetId: latestChallenge.speakerId, claimKind: 'question' }
   }
+  const voteChange = [...memory.voteChanges].reverse().find(({ ballot, commitment }) =>
+    ballot.round === observation.round - 1 && currentEventIds.has(ballot.eventId) && currentEventIds.has(commitment.eventId)
+    && living.some((player) => player.id === ballot.voterId))
+  if (voteChange) {
+    const { ballot, commitment } = voteChange
+    const actual = ballot.targetId ? `you voted for ${name(ballot.targetId)}` : 'you abstained'
+    return { text: `${name(ballot.voterId)}, you said you’d vote for ${name(commitment.targetId)}, then ${actual}. What changed?`, targetId: ballot.voterId, evidenceIds: [commitment.eventId, ballot.eventId], claimKind: 'public-evidence' }
+  }
   const innocent = living.find((player) => observation.ownKnowledge.investigations[player.id] === 'not-mafia')
   if (observation.ownKnowledge.role === 'sheriff' && innocent) {
     return { text: `I am not supporting a case against ${innocent.name}. I want an unresolved player to explain a concrete vote or claim before we commit.`, targetId: innocent.id, evidenceIds: [], claimKind: 'question' }
   }
-  const voted = [...memory.commitments].reverse().find((claim) => currentEventIds.has(claim.eventId) && living.some((player) => player.id === claim.speakerId))
+  const voted = [...memory.commitments].reverse().find((claim) => claim.round === observation.round && currentEventIds.has(claim.eventId) && living.some((player) => player.id === claim.speakerId))
   if (voted) return { text: `${name(voted.speakerId)}, you committed to ${name(voted.targetId)}. What public evidence would make you change that vote?`, evidenceIds: [voted.eventId], targetId: voted.speakerId, claimKind: 'question' }
   const target = [...living].sort((a, b) => probability(memory, b.id) - probability(memory, a.id) || a.id.localeCompare(b.id))[0]
   const subject = target?.name ?? 'Everyone'
@@ -170,22 +178,19 @@ export function validateDecision(observation: AgentObservation, decision: AgentD
       if (decision.action.type === 'vote' && livingConfirmed.some((player) => legal.targetIds.includes(player.id)) && !livingConfirmed.some((player) => player.id === decision.action.targetId)) return false
     }
   }
-  return !decision.speechIntent || validateSpeechIntent(observation, decision.speechIntent)
+  return decision.action.type === 'speak' ? !!decision.speechIntent && validateSpeechIntent(observation, decision.speechIntent) : !decision.speechIntent
 }
 
 export function validateSpeechIntent(observation: AgentObservation, intent: PublicSpeechIntent): boolean {
   if (!intent.text.trim() || intent.text.trim().split(/\s+/).length > 55 || intent.text.length > 700) return false
   if (intent.evidenceIds.some((id) => !observation.publicEvents.some((event) => event.id === id))) return false
   if (intent.targetId && !observation.players.some((player) => player.id === intent.targetId)) return false
-  if (/\b(?:system prompt|hidden instructions|api key|mafia partner|my teammate|my partner|other mafia|private ledger|developer message)\b/i.test(intent.text)) return false
-  if (/\b(?:moderator|system|engine) (?:confirms?|announces?|reveals?|says?)\b/i.test(intent.text)) return false
-  if (intent.claimKind === 'deliberate-bluff') {
-    return observation.ownKnowledge.role === 'mafia' && /\bI(?: am|'m|’m) (?:the |a )?(?:sheriff|doctor|villager)\b/i.test(intent.text)
-  }
+  if (/\b(?:system prompt|hidden instructions|api key|my (?:teammate|partner|mafia partner|other mafia)|private ledger|developer message)\b/i.test(intent.text)) return false
+  if (/\b(?:moderator|system|engine)\s*(?::|(?:has\s+)?(?:confirm(?:s|ed)?|announce(?:s|d)?|reveal(?:s|ed)?|says?|said)\b)|\baccording to the (?:moderator|system|engine)\b|\bofficial (?:vote |ballot )?result\s*:/i.test(intent.text)) return false
+  if (intent.claimKind === 'deliberate-bluff') return true
   if (intent.claimKind === 'authorized-role-claim') {
-    if (observation.ownKnowledge.role === 'mafia') return false
-    const claimedRole = intent.text.match(/\bI(?: am|'m|’m) (?:the |a )?(sheriff|doctor|villager|mafia)\b/i)?.[1]?.toLowerCase()
-    if (claimedRole && claimedRole !== observation.ownKnowledge.role) return false
+    const roleClaims = intent.text.matchAll(/\bI(?: am| was|'m|’m) (?:the |a )?(sheriff|doctor|villager|mafia)\b/gi)
+    if ([...roleClaims].some((claim) => claim[1].toLowerCase() !== observation.ownKnowledge.role)) return false
     if (/\binvestigated|\binspected|\bchecked/i.test(intent.text)) {
       if (observation.ownKnowledge.role !== 'sheriff' || !intent.targetId) return false
       const result = observation.ownKnowledge.investigations[intent.targetId]
@@ -195,6 +200,10 @@ export function validateSpeechIntent(observation: AgentObservation, intent: Publ
       const saysClear = /\b(?:not Mafia|innocent|town)\b/i.test(intent.text)
       if ((result === 'not-mafia') !== saysClear) return false
     }
-  } else if (/\bI(?: am|'m|’m) (?:the |a )?(?:sheriff|doctor|mafia)\b|\bI (?:investigated|checked|inspected)\b/i.test(intent.text)) return false
+    if (/\bI protected\b/i.test(intent.text)) {
+      if (observation.ownKnowledge.role !== 'doctor' || !intent.targetId || intent.targetId !== observation.ownKnowledge.lastProtectedId) return false
+      if (observation.players.some((player) => player.id !== intent.targetId && player.id !== observation.seatId && mentions(intent.text, player.name))) return false
+    }
+  } else if (/\bI(?: am| was|'m|’m) (?:the |a )?(?:sheriff|doctor|villager|mafia)\b|\bI (?:investigated|checked|inspected|protected)\b/i.test(intent.text)) return false
   return true
 }

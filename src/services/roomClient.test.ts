@@ -53,7 +53,7 @@ describe('authenticated room transport', () => {
     expect(result.current.snapshot?.self.submitted).toBe(true)
   })
   it('includes game and phase identity and rejects failed commands back to the form', async () => {
-    const { result } = await connected()
+    const { result, socket } = await connected()
     fetchMock.mockResolvedValueOnce(response({ error: 'That phase has ended.' }, 409))
     await act(async () => { await expect(result.current.command({ type: 'vote', payload: { targetId: 'other' } })).rejects.toThrow('That phase has ended.') })
     expect(result.current.error).toContain('phase has ended')
@@ -61,6 +61,15 @@ describe('authenticated room transport', () => {
     expect(sent).toMatchObject({ gameId: 'game', phaseId: 'phase', type: 'vote', payload: { targetId: 'other' } })
     expect(sent.commandId).toMatch(/^[a-f0-9-]{36}$/)
     expect(sent.seatId).toBeUndefined()
+    act(() => socket.receive(state(2)))
+    expect(result.current.error).toContain('phase has ended')
+  })
+  it('sends a valid command from plain HTTP where randomUUID is unavailable', async () => {
+    const { result } = await connected()
+    vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
+    fetchMock.mockResolvedValueOnce(response(state(2)))
+    await act(async () => result.current.command({ type: 'vote', payload: { targetId: 'other' } }))
+    expect(JSON.parse(fetchMock.mock.calls.at(-1)![1].body).commandId).toMatch(/^[0-9a-f]{32}$/)
   })
   it('stops retrying an expired membership and allows a new room', async () => {
     sessionStorage.setItem('mafia.room', 'EXPIRED')

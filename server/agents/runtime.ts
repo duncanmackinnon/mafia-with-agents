@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { AgentDecision, AgentObservation, PublicSpeechIntent } from '../../src/shared/rooms.js'
 import { GameBudget, localCostLedger, type BudgetState, type CostLedger, type BudgetPurpose, FREE_TEXT_NOTICE } from './budget.js'
-import { applyModelBeliefs, updateSeatMemory, type SeatMemory } from './memory.js'
+import { updateSeatMemory, type SeatMemory } from './memory.js'
 import { decisionEnvelope, deterministicDecision, meaningfulDiscussionEvents, validateDecision, validateSpeechIntent } from './policy.js'
 import { buildDecisionInput, buildPublicSpeechInput, DECISION_INSTRUCTIONS, DECISION_SCHEMA, SPEECH_INSTRUCTIONS, validatePublicWording } from './prompts.js'
 import { linkedController, sharedProviderPool, StaleAgentWorkError, WorkPool } from './scheduler.js'
@@ -144,8 +144,7 @@ export class AgentRuntime {
     const discussion = baseline.action.type === 'speak'
     if (discussion) {
       const evidence = meaningfulDiscussionEvents(observation).at(-1)
-      if (!evidence || !/\b(?:mafia|sheriff|doctor|vote|claim|because|investigat|contradict)\w*\b/i.test(evidence.text)) return baseline
-      const planKey = `${observation.phaseId}:${evidence.id}`
+      const planKey = `${observation.phaseId}:${evidence?.id ?? 'opening'}`
       if (this.discussionPlans.get(key) === planKey) return baseline
       this.discussionPlans.set(key, planKey)
       await this.persist()
@@ -191,8 +190,9 @@ export class AgentRuntime {
       if (decision.beliefs?.some((belief) => !observation.players.some((player) => player.id === belief.targetId)
         || belief.evidenceIds.some((id) => !observation.publicEvents.some((event) => event.id === id)))) return baseline
       // Reweight whole feasible worlds, preserving hard certainty and role counts.
-      applyModelBeliefs(memory, decision.beliefs ?? [], observation.phaseId)
-      decision.beliefs = memory.beliefs
+      const updated = updateSeatMemory(observation, memory, decision.beliefs)
+      this.memories.set(key, updated)
+      decision.beliefs = updated.beliefs
       await this.persist()
       return decision
     }, signal, 2)
@@ -259,11 +259,11 @@ export class AgentRuntime {
     this.sequence += 1
     const utteranceId = work.utteranceId ?? `utterance-${observation.phaseId}-${this.sequence}`
     let intent = baseline
-    let source: AgentSpeechResult['source'] = 'deterministic'
+    let source = approved.source
     try {
-      // Authorized claims/bluffs are spoken exactly, keeping the authorization boundary tight.
-      if (this.options.provider && !this.budgetTextGames.has(observation.gameId)
-        && baseline.claimKind !== 'authorized-role-claim' && baseline.claimKind !== 'deliberate-bluff') {
+      // Keep vetted claims and model-written lines intact for voice playback.
+      if (approved.source !== 'model' && this.options.provider && !this.budgetTextGames.has(observation.gameId)
+        && (!baseline.claimKind || baseline.claimKind === 'question')) {
         const request: GenerationRequest = {
           model: 'gpt-5.6-luna', effort: 'none', instructions: SPEECH_INSTRUCTIONS,
           input: buildPublicSpeechInput(observation, baseline), maxOutputTokens: 256, stream: true,

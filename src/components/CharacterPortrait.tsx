@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { ArrowLeft, ArrowRight, RotateCcw } from 'lucide-react'
 import { CREATURE_COLORS, CREATURE_SPECIES, decodeCreature, encodeCreature } from '../shared/creatures'
 import { CreatureFallback } from './creatures/CreatureFallback'
 import type { CreaturePose } from './creatures/renderer'
@@ -22,41 +23,22 @@ export function CharacterPortrait({ seed, className = '', interactive = false }:
 
   useEffect(() => {
     let stopped = false
-    let frame = 0
     let cancelStill: (() => void) | undefined
     let engine: typeof import('./creatures/renderer') | undefined
-    let webglFailed = false
-    let visible = true
     let size = { width: 320, height: 320 }
-    let previousFrame = 0
     const target = canvas.current, wrapper = container.current
     if (!target || !wrapper) return
     setRendering('fallback')
-    const reduced = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : undefined
     const showFallbackPose = () => {
       if (fallback.current) fallback.current.style.transform = interactive ? `perspective(600px) rotateY(${Math.sin(pose.current.yaw) * 13}deg) rotateX(${-pose.current.pitch * 15}deg)` : ''
-    }
-    const paint = (time = 0) => {
-      if (stopped || !engine || !target.isConnected) return
-      const ok = engine.renderCreatureFrame(target, genome, size.width, size.height, { ...pose.current, time })
-      setRendering((current) => current === (ok ? 'webgl' : 'fallback') ? current : ok ? 'webgl' : 'fallback')
-      if (!ok) { webglFailed = true; showFallbackPose() }
-    }
-    const tick = (time: number) => {
-      if (stopped || webglFailed || !interactive || reduced?.matches || !visible || document.hidden) { frame = 0; return }
-      if (time - previousFrame >= 1000 / 24) { previousFrame = time; paint(time / 1000) }
-      frame = requestAnimationFrame(tick)
-    }
-    const resume = () => {
-      cancelAnimationFrame(frame); frame = 0
-      if (!stopped && !webglFailed && interactive && !reduced?.matches && visible && !document.hidden) frame = requestAnimationFrame(tick)
-      else if (interactive) paint()
     }
     const render = () => {
       showFallbackPose()
       if (!engine || stopped) return
-      if (interactive) { paint(); resume() }
-      else {
+      if (interactive) {
+        const ok = engine.renderCreatureFrame(target, genome, size.width, size.height, pose.current)
+        setRendering(ok ? 'webgl' : 'fallback')
+      } else {
         cancelStill?.()
         cancelStill = engine.requestCreatureStill(target, genome, size.width, size.height, (ok) => { if (!stopped) setRendering(ok ? 'webgl' : 'fallback') })
       }
@@ -72,18 +54,12 @@ export function CharacterPortrait({ seed, className = '', interactive = false }:
     const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : undefined
     resize?.observe(wrapper)
     measure()
-    const observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; if (interactive) resume() }, { rootMargin: '100px' }) : undefined
-    observer?.observe(wrapper)
-    const onVisibility = () => { if (interactive) resume() }
-    document.addEventListener('visibilitychange', onVisibility)
-    reduced?.addEventListener('change', resume)
     // DOM-only environments get the illustrated creature without attempting a WebGL context.
     if (typeof window.WebGL2RenderingContext !== 'undefined') {
       void import('./creatures/renderer').then((module) => { if (!stopped) { engine = module; render() } }).catch(() => { if (!stopped) setRendering('fallback') })
     }
     return () => {
-      stopped = true; cancelAnimationFrame(frame); cancelStill?.(); resize?.disconnect(); observer?.disconnect()
-      document.removeEventListener('visibilitychange', onVisibility); reduced?.removeEventListener('change', resume)
+      stopped = true; cancelStill?.(); resize?.disconnect()
       redraw.current = null; drag.current = null
     }
   }, [identity, interactive])
@@ -93,7 +69,7 @@ export function CharacterPortrait({ seed, className = '', interactive = false }:
     redraw.current?.()
   }
   const down = (event: PointerEvent<HTMLDivElement>) => {
-    if (!interactive || (event.pointerType === 'mouse' && event.button !== 0)) return
+    if (!interactive || event.target instanceof Element && event.target.closest('button') || (event.pointerType === 'mouse' && event.button !== 0)) return
     event.preventDefault(); event.currentTarget.focus()
     event.currentTarget.setPointerCapture?.(event.pointerId)
     drag.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
@@ -105,7 +81,7 @@ export function CharacterPortrait({ seed, className = '', interactive = false }:
     previous.x = event.clientX; previous.y = event.clientY
   }
   const key = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (!interactive || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home'].includes(event.key)) return
+    if (!interactive || event.target !== event.currentTarget || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home'].includes(event.key)) return
     event.preventDefault()
     if (event.key === 'Home') rotate(DEFAULT_POSE.yaw, DEFAULT_POSE.pitch)
     else rotate(pose.current.yaw + (event.key === 'ArrowLeft' ? -0.18 : event.key === 'ArrowRight' ? 0.18 : 0), pose.current.pitch + (event.key === 'ArrowUp' ? -0.08 : event.key === 'ArrowDown' ? 0.08 : 0))
@@ -116,6 +92,13 @@ export function CharacterPortrait({ seed, className = '', interactive = false }:
     style={{ position: 'relative', display: 'block', overflow: 'hidden', background: `linear-gradient(145deg, color-mix(in srgb, ${palette.body}, #fff4df 72%), color-mix(in srgb, ${palette.body}, #dce0d0 42%))`, cursor: interactive ? 'grab' : undefined, touchAction: interactive ? 'none' : undefined }}>
     <div ref={fallback} style={{ position: 'absolute', inset: 0, visibility: rendering === 'webgl' ? 'hidden' : 'visible', pointerEvents: 'none' }}><CreatureFallback genome={genome} /></div>
     <canvas ref={canvas} aria-hidden="true" style={{ display: 'block', position: 'absolute', inset: 0, width: '100%', height: '100%', visibility: rendering === 'webgl' ? 'visible' : 'hidden', pointerEvents: 'none' }} />
-    {interactive && <span id={descriptionId} className="sr-only">Drag to turn your creature. Use the arrow keys to rotate, or Home to face forward.</span>}
+    {interactive && <>
+      <span id={descriptionId} className="sr-only">Drag to turn your creature. Use the arrow keys to rotate, or Home to face forward.</span>
+      <div className="portrait-controls">
+        <button type="button" aria-label="Turn creature left" title="Turn left" onClick={() => rotate(pose.current.yaw - 0.35, pose.current.pitch)}><ArrowLeft size={17} /></button>
+        <button type="button" aria-label="Reset creature pose" title="Reset pose" onClick={() => rotate(DEFAULT_POSE.yaw, DEFAULT_POSE.pitch)}><RotateCcw size={16} /></button>
+        <button type="button" aria-label="Turn creature right" title="Turn right" onClick={() => rotate(pose.current.yaw + 0.35, pose.current.pitch)}><ArrowRight size={17} /></button>
+      </div>
+    </>}
   </div>
 }

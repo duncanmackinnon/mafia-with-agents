@@ -47,4 +47,16 @@ describe('purposeful discussion', () => {
     expect(budget.snapshot().reservations.find((entry) => entry.purpose === 'voice')?.status).toBe('released')
     expect(budget.snapshot().reservations.find((entry) => entry.purpose === 'routine')?.status).toBe('settled')
   })
+  it('lets a model choose a Villager cover story on the opening and speaks it with one planning call', async () => {
+    const observation = scene()
+    const line = `I’m the Doctor. I protected ${observation.players[1].name} last night.`
+    const generate = vi.fn(async () => ({ status: 'completed' as const,
+      text: JSON.stringify({ action: 'speak', targetId: observation.players[1].id, statement: line, claimKind: 'deliberate-bluff', evidenceIds: [], beliefs: [], reason: 'Draw attention from the real Doctor.' }),
+      usage: { inputTokens: 100, outputTokens: 40, cachedInputTokens: 0 } }))
+    const runtime = new AgentRuntime({ provider: { generate } })
+    const decision = await runtime.decide(observation)
+    expect(decision.source).toBe('model')
+    expect((await runtime.speak(observation, decision)).intent.text).toBe(line)
+    expect(generate).toHaveBeenCalledTimes(1)
+  })
 })
