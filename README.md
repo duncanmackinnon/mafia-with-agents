@@ -8,6 +8,8 @@ A social deduction game for private tables of six or twelve. Play solo or invite
 
 **Live demo:** [mafia-with-agents.vercel.app](https://mafia-with-agents.vercel.app/) runs solo practice: you play one seat at a local table against the deterministic computer players. Room invitations, shared voice and model-driven agents need the room coordinator, so try those by running the game locally (below) or on a full deployment ([deployment guide](docs/DEPLOYMENT.md)).
 
+![A six-seat table during discussion, with computer players and the town record](docs/images/discussion.png)
+
 ## Run locally
 
 Use Node.js 22, the version used by CI.
