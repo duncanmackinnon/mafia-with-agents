@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { addSpeech, makeObservation } from '../../evals/tacticalCases.js'
-import { deterministicDecision, validateDecision } from './policy.js'
+import { buildDeterministicSpeech, deterministicDecision, validateDecision } from './policy.js'
+import { updateSeatMemory } from './memory.js'
 import { AgentRuntime } from './runtime.js'
 import { GameBudget, localCostLedger } from './budget.js'
 
@@ -58,5 +59,27 @@ describe('purposeful discussion', () => {
     expect(decision.source).toBe('model')
     expect((await runtime.speak(observation, decision)).intent.text).toBe(line)
     expect(generate).toHaveBeenCalledTimes(1)
+  })
+  it('does not repeat an opener another seat already used this round', () => {
+    const observation = scene()
+    const first = buildDeterministicSpeech(observation, updateSeatMemory(observation))
+    addSpeech(observation, 3, first.text)
+    const second = buildDeterministicSpeech(observation, updateSeatMemory(observation))
+    expect(second.text).not.toBe(first.text)
+    expect(validateDecision(observation, deterministicDecision(observation))).toBe(true)
+  })
+  it('opens day discussion by naming the player who died overnight', () => {
+    const observation = scene()
+    const victim = observation.players[4]
+    victim.alive = false
+    observation.publicEvents.push({ id: 'death-2', sequence: 1, round: observation.round, phase: 'night', speaker: 'Moderator',
+      text: `${victim.name} did not survive the night. Their role was villager.`, kind: 'system', createdAt: 1 })
+    const decision = deterministicDecision(observation)
+    expect(decision.action.type).toBe('speak')
+    expect(decision.speechIntent?.text).toContain(`We lost ${victim.name} last night.`)
+    expect(validateDecision(observation, decision)).toBe(true)
+    addSpeech(observation, 1, decision.speechIntent!.text)
+    observation.seatId = observation.players[3].id
+    expect(buildDeterministicSpeech(observation, updateSeatMemory(observation)).text).not.toContain('We lost')
   })
 })

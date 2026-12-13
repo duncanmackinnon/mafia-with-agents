@@ -193,7 +193,10 @@ function resolveNight(game: MultiplayerMatch, now: number) {
     game.privateNotices[sheriff.id] = `${investigated.name} is ${investigated.role === 'mafia' ? 'Mafia' : 'not Mafia'}.`
   }
   for (const mafia of living.filter(player => player.role === 'mafia')) {
-    game.privateNotices[mafia.id] = killedTarget ? `The Mafia selected ${game.players.find(p => p.id === killedTarget)?.name}.` : 'The Mafia did not select a target.'
+    const chosen = game.players.find(p => p.id === killedTarget)?.name
+    const split = ties.length > 1 ? ` Your team's picks were tied, so the tiebreak chose ${chosen}.` : ''
+    const saved = killedTarget && killedTarget === protectedId ? ' They were protected and survived.' : ''
+    game.privateNotices[mafia.id] = killedTarget ? `The Mafia selected ${chosen}.${split}${saved}` : 'The Mafia did not select a target.'
   }
   const victim = killedTarget && killedTarget !== protectedId ? game.players.find(player => player.id === killedTarget) : undefined
   if (victim) { victim.alive = false; game.revealedIds.push(victim.id) }
