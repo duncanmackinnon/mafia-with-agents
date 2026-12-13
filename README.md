@@ -6,6 +6,8 @@ A social deduction game for private tables of six or twelve. Play solo or invite
 - **Customizable creatures.** Pick a species, color, eyes and accessory. Rotate the 3D preview by dragging or using the keyboard.
 - **Text play by default.** Deterministic computer players work without API keys. Shared voice and model-driven agents can be enabled on a configured deployment.
 
+**Live demo:** [mafia-with-agents.vercel.app](https://mafia-with-agents.vercel.app/) runs solo practice: you play one seat at a local table against the deterministic computer players. Room invitations, shared voice and model-driven agents need the room coordinator, so try those by running the game locally (below) or on a full deployment ([deployment guide](docs/DEPLOYMENT.md)).
+
 ## Run locally
 
 Use Node.js 22, the version used by CI.
@@ -97,3 +99,7 @@ The legacy single-player engine and provider adapters remain as regression refer
 | `workers/voice/` | Identified transcription, AI TTS and interruption handling |
 | `server/roomProxy.ts`, `api/rooms/` | Vercel same-origin HTTP boundary |
 | `evals/` | Bounded tactical and paired-game evaluation |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
