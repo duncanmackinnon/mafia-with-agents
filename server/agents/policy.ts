@@ -118,21 +118,32 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
   if (voted) return { text: `${name(voted.speakerId)}, you committed to ${name(voted.targetId)}. What public evidence would make you change that vote?`, evidenceIds: [voted.eventId], targetId: voted.speakerId, claimKind: 'question' }
   const target = [...living].sort((a, b) => probability(memory, b.id) - probability(memory, a.id) || a.id.localeCompare(b.id))[0]
   const subject = target?.name ?? 'Everyone'
-  const openers = [
-    `${subject}, give us your strongest read and the fact that would overturn it. I want a position we can check when the votes come out.`,
-    `Before we build a bandwagon, ${subject}, compare two suspects. What makes one explanation better? Confidence without a reason is an excellent costume for a bad argument.`,
-    `${subject}, who would you trust with the deciding vote, and why? I am interested in the alliances people are willing to defend in public.`,
-    `My opening position is uncertainty. ${subject}, put a specific claim on the table; I will compare it with the record instead of guessing from somebody's personality.`,
-    `We need commitments we can revisit. ${subject}, name a tentative vote and one reason to abandon it. Nobody gets permanent credit for sounding certain.`,
-    `${subject}, what should the town test first? A neat story is useful, but I want to know which observable result would prove it wrong.`,
-    `I am watching how people explain their choices. ${subject}, walk us through your leading suspicion, including the strongest innocent explanation for the same behavior.`,
-    `${subject}, make the best case against your own theory. If it survives that, we have something worth discussing before we seal our votes.`,
-    `One accusation repeated ten times is still one accusation. ${subject}, add a different piece of evidence, or tell us honestly that your read is a hunch.`,
-    `${subject}, which two stories cannot both be true? Let's challenge a concrete disagreement and see who explains it, before turning the room into a popularity contest.`,
-    `I would rather revise a weak read than defend it forever. ${subject}, give me a testable reason for your preferred vote and I will take it seriously.`,
+  const roundSpeech = observation.publicEvents.filter((event) => event.kind === 'speech' && event.phase === 'discussion' && event.round === observation.round)
+  const deathNotice = [...observation.publicEvents].reverse().find((event) => event.kind === 'system' && event.round === observation.round && / did not survive the night\./.test(event.text))
+  const victim = deathNotice?.text.match(/^(.+?) did not survive the night\./)?.[1]
+  if (victim && !roundSpeech.some((event) => mentions(event.text, victim))) {
+    const asked = target ? `${target.name}, ` : ''
+    return { text: `We lost ${victim} last night. ${asked}who gained the most from removing them, and what did they say yesterday that we should reread?`, targetId: target?.id, evidenceIds: [deathNotice!.id], claimKind: 'public-evidence' }
+  }
+  const openers: Array<(subject: string) => string> = [
+    (subject) => `${subject}, give us your strongest read and the fact that would overturn it. I want a position we can check when the votes come out.`,
+    (subject) => `Before we build a bandwagon, ${subject}, compare two suspects. What makes one explanation better? Confidence without a reason is an excellent costume for a bad argument.`,
+    (subject) => `${subject}, who would you trust with the deciding vote, and why? I am interested in the alliances people are willing to defend in public.`,
+    (subject) => `My opening position is uncertainty. ${subject}, put a specific claim on the table; I will compare it with the record instead of guessing from somebody's personality.`,
+    (subject) => `We need commitments we can revisit. ${subject}, name a tentative vote and one reason to abandon it. Nobody gets permanent credit for sounding certain.`,
+    (subject) => `${subject}, what should the town test first? A neat story is useful, but I want to know which observable result would prove it wrong.`,
+    (subject) => `I am watching how people explain their choices. ${subject}, walk us through your leading suspicion, including the strongest innocent explanation for the same behavior.`,
+    (subject) => `${subject}, make the best case against your own theory. If it survives that, we have something worth discussing before we seal our votes.`,
+    (subject) => `One accusation repeated ten times is still one accusation. ${subject}, add a different piece of evidence, or tell us honestly that your read is a hunch.`,
+    (subject) => `${subject}, which two stories cannot both be true? Let's challenge a concrete disagreement and see who explains it, before turning the room into a popularity contest.`,
+    (subject) => `I would rather revise a weak read than defend it forever. ${subject}, give me a testable reason for your preferred vote and I will take it seriously.`,
   ]
-  const index = [...observation.seatId].reduce((sum, character) => sum + character.charCodeAt(0), observation.round) % openers.length
-  return { text: openers[index], evidenceIds: [], claimKind: 'question' }
+  const start = [...observation.seatId].reduce((sum, character) => sum + character.charCodeAt(0), observation.round) % openers.length
+  // Two seats can hash to the same opener. Skip any opener someone already used this round, whoever it addressed.
+  const said = new Set(roundSpeech.map((event) => event.text))
+  const names = [...observation.players.map((player) => player.name), 'Everyone']
+  const fresh = openers.map((_, offset) => openers[(start + offset) % openers.length]).find((opener) => !names.some((candidate) => said.has(opener(candidate))))
+  return { text: (fresh ?? openers[start])(subject), evidenceIds: [], claimKind: 'question' }
 }
 
 export function deterministicDecision(observation: AgentObservation, memory = updateSeatMemory(observation)): AgentDecision {
