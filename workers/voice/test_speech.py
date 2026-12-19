@@ -38,6 +38,11 @@ class SpeechTest(unittest.IsolatedAsyncioTestCase):
         async for raw in socket:
             item = json.loads(raw)
             request.append(item)
+            if getattr(self, 'reject_first', 0) > 0 and len(self.requests) <= self.reject_first:
+                if item.get('text') == '':
+                    await socket.send(json.dumps({'error': 'too_many_concurrent_requests', 'code': 1008, 'message': 'Too many concurrent connections'}))
+                    return
+                continue
             if item.get('text', '').strip():
                 await socket.send(json.dumps({'audio': base64.b64encode(bytes(960)).decode()}))
             if item.get('text') == '' and not getattr(self, 'stall', False):
@@ -79,3 +84,24 @@ class SpeechTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e['confirmed'] for e in events if e['type'] == 'settle'], [False])
         self.assertEqual(events[-1]['type'], 'failure')
         self.assertNotIn('voice', self.room.tts.entries)
+
+    async def test_transient_provider_rejection_before_audio_retries_on_fresh_socket(self):
+        self.reject_first = 1
+        with patch('main.TTS_RETRY_DELAY_SECONDS', 0.01), self.assertLogs('mafia.voice', level='WARNING') as logs:
+            await self.room.speak(dict(utteranceId='retry-1', phaseId='day', seatId='bot', text='Recovered.',
+                                       voiceId='voice', reservationId='retry-1', maximumMicros=1000))
+        events = [call.args[0] for call in self.room.controller.send.await_args_list]
+        self.assertFalse(any(e['type'] == 'failure' for e in events))
+        self.assertEqual([e['confirmed'] for e in events if e['type'] == 'settle'], [True])
+        self.assertEqual(events[-1]['event']['text'], 'Recovered.')
+        self.assertEqual(len(self.requests), 2)
+        self.assertTrue(any('Too many concurrent connections' in line for line in logs.output))
+
+    async def test_repeated_provider_rejection_logs_detail_and_reports_failure(self):
+        self.reject_first = 2
+        with patch('main.TTS_RETRY_DELAY_SECONDS', 0.01), self.assertLogs('mafia.voice', level='ERROR') as logs:
+            await self.room.speak(dict(utteranceId='reject-2', phaseId='day', seatId='bot', text='Denied.',
+                                       voiceId='voice', reservationId='reject-2', maximumMicros=1000))
+        events = [call.args[0] for call in self.room.controller.send.await_args_list]
+        self.assertEqual(events[-1]['type'], 'failure')
+        self.assertTrue(any('Too many concurrent connections' in line for line in logs.output))

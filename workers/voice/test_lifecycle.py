@@ -260,3 +260,37 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('alice', room.muted)
         finally:
             await room.close()
+
+    async def test_warm_skips_while_human_mic_is_active_and_missing_mafia_cancel_preserves_public(self):
+        self.room.tts.warm = AsyncMock()
+        self.room.streams['alice'] = asyncio.create_task(asyncio.sleep(60))
+        try:
+            self.room.warm('voiceA')
+            await asyncio.sleep(0)
+            self.room.tts.warm.assert_not_awaited()
+        finally:
+            self.room.streams['alice'].cancel()
+            await asyncio.gather(self.room.streams['alice'], return_exceptions=True)
+            self.room.streams.clear()
+
+        lease = time.time() * 1000 + 60000
+        messages = [
+            json.dumps({'type': 'room.start', 'code': 'ROOM', 'channel': 'public', 'gameId': 'game', 'phaseId': 'day-1', 'roomName': 'mafia-r-g', 'url': 'wss://example.invalid', 'token': 'tok-pub', 'allowedSeatIds': [], 'leaseUntil': lease}),
+            json.dumps({'type': 'cancel', 'code': 'ROOM', 'channel': 'mafia'}),
+        ]
+        class Socket:
+            def __init__(self):
+                self.send = AsyncMock()
+            def __aiter__(self):
+                async def items():
+                    for item in messages:
+                        yield item
+                return items()
+        controller = main.Controller(Socket())
+        self.native_room.connect = AsyncMock()
+        self.native_room.local_participant = SimpleNamespace(publish_track=AsyncMock())
+        with patch.object(main.rtc.LocalAudioTrack, 'create_audio_track', return_value=object()):
+            await controller.run()
+            pub = controller.rooms[('ROOM', 'public')]
+            self.assertFalse(pub.gate.cancelled)
+            await controller.close()

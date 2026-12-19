@@ -81,3 +81,19 @@ class ConnectionsTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(warm, return_exceptions=True)
         self.assertTrue(cancelled.is_set())
         self.assertEqual(pool.entries, {})
+
+    async def test_drain_idle_closes_only_idle_sockets(self):
+        sockets = {}
+        async def connect(voice):
+            sockets[voice] = Socket()
+            return sockets[voice]
+        pool = VoiceConnections(connect)
+        try:
+            active = await pool.acquire('active')
+            await pool.warm('idle')
+            await pool.drain_idle()
+            self.assertFalse(active.closed)
+            self.assertTrue(sockets['idle'].closed)
+            self.assertEqual(list(pool.entries.keys()), ['active'])
+        finally:
+            await pool.close()

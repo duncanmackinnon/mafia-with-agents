@@ -20,6 +20,7 @@ load_dotenv()
 LOG = logging.getLogger('mafia.voice')
 STT_RENEW_AFTER_SECONDS = 6
 TTS_RECEIVE_TIMEOUT_SECONDS = 10
+TTS_RETRY_DELAY_SECONDS = 0.45
 
 
 class Controller:
@@ -61,11 +62,14 @@ class Controller:
                 old = self.rooms.pop(key, None)
                 if old:
                     await old.close()
+                for (room_code, _), existing in list(self.rooms.items()):
+                    if room_code == code:
+                        await existing.tts.drain_idle()
                 room = VoiceRoom(self, message)
                 self.rooms[key] = room
                 room.start_task = asyncio.create_task(room.start())
             elif kind == 'cancel':
-                targets = [self.rooms[key]] if has_channel and key in self.rooms else [
+                targets = ([self.rooms[key]] if key in self.rooms else []) if has_channel else [
                     room for (room_code, _), room in list(self.rooms.items()) if room_code == code
                 ]
                 for room in targets:
@@ -136,7 +140,7 @@ class VoiceRoom:
         return await websockets.connect(endpoint, additional_headers={'xi-api-key': os.environ['ELEVENLABS_API_KEY']}, max_size=4_194_304, open_timeout=5, close_timeout=1)
 
     def warm(self, voice_id):
-        if self.closed:
+        if self.closed or self.streams:
             return
         async def prepare():
             with contextlib.suppress(Exception):
@@ -234,6 +238,7 @@ class VoiceRoom:
                 stopped.append(task)
         if phase_changed or not self.allowed:
             await self.cancel()
+            await self.tts.drain_idle()
         await asyncio.gather(*stopped, return_exceptions=True)
         for seat in self.allowed:
             self.activate(seat)
@@ -290,7 +295,8 @@ class VoiceRoom:
                             if text and seat in self.allowed and phase_id == self.phase_id:
                                 await self.event('human-transcript', phase_id, seatId=seat, text=text[:2000])
                         elif 'error' in result.get('message_type', ''):
-                            raise RuntimeError('Transcription provider rejected the audio stream')
+                            detail = result.get('error') or result.get('message') or result.get('message_type')
+                            raise RuntimeError(f'Transcription provider rejected the audio stream: {detail}')
                 async def transmit():
                     async for frame_event in stream:
                         if seat not in self.allowed or phase_id != self.phase_id:
@@ -355,53 +361,81 @@ class VoiceRoom:
                 return
             if self.start_task:
                 await self.start_task
-            socket = await self.tts.acquire(message['voiceId'])
-            if not self.gate.accepts(utterance_id) or self.closed or phase_id != self.phase_id:
-                return
-            dispatched = True
-            # Each socket carries one line. A space initializes the stream and
-            # the empty string ends input so ElevenLabs sends the final marker.
-            await socket.send(json.dumps({'text': ' '}))
-            await socket.send(json.dumps({'text': text + ' '}))
-            await socket.send(json.dumps({'text': ''}))
-            while self.gate.accepts(utterance_id):
-                # LiveKit capture_frame applies backpressure at playback speed.
-                # Time only the provider wait, never the duration of the line.
-                raw = await asyncio.wait_for(socket.recv(), TTS_RECEIVE_TIMEOUT_SECONDS)
-                event = json.loads(raw)
-                if event.get('error') or event.get('message_type') == 'error':
-                    raise RuntimeError('ElevenLabs rejected the speech request')
-                chunk_start = sent_samples / 24000
-                marks = event.get('alignment') or event.get('normalizedAlignment') or event.get('normalized_alignment') or {}
-                for character, start, duration in zip(marks.get('chars', []), marks.get('charStartTimesMs', marks.get('char_start_times_ms', [])),
-                                                       marks.get('charDurationsMs', marks.get('char_durations_ms', []))):
-                    alignment.append((chunk_start + (start + duration) / 1000, character))
-                if event.get('audio'):
-                    pcm = base64.b64decode(event['audio'])
-                    if len(pcm) % 2:
-                        raise RuntimeError('Invalid PCM frame')
-                    # Small frames keep the output cancellation queue bounded to 100ms.
-                    for index in range(0, len(pcm), 960):
-                        if not self.gate.accepts(utterance_id):
+            for attempt in range(2):
+                socket = await self.tts.acquire(message['voiceId'])
+                if not self.gate.accepts(utterance_id) or self.closed or phase_id != self.phase_id:
+                    return
+                dispatched = True
+                # Each socket carries one line. A space initializes the stream and
+                # the empty string ends input so ElevenLabs sends the final marker.
+                try:
+                    await socket.send(json.dumps({'text': ' '}))
+                    await socket.send(json.dumps({'text': text + ' '}))
+                    await socket.send(json.dumps({'text': ''}))
+                    retry_fresh = False
+                    while self.gate.accepts(utterance_id):
+                        # LiveKit capture_frame applies backpressure at playback speed.
+                        # Time only the provider wait, never the duration of the line.
+                        raw = await asyncio.wait_for(socket.recv(), TTS_RECEIVE_TIMEOUT_SECONDS)
+                        event = json.loads(raw)
+                        if event.get('error') or event.get('message_type') == 'error':
+                            detail = event.get('message') or event.get('error') or event.get('message_type')
+                            code = event.get('code')
+                            summary = f'{detail} (code={code})' if code is not None else str(detail)
+                            if attempt == 0 and not started and self.gate.accepts(utterance_id) and not self.closed and phase_id == self.phase_id:
+                                LOG.warning('ElevenLabs rejected speech before playback (%s); retrying on a fresh connection', summary)
+                                retry_fresh = True
+                                break
+                            raise RuntimeError(f'ElevenLabs rejected the speech request: {summary}')
+                        chunk_start = sent_samples / 24000
+                        marks = event.get('alignment') or event.get('normalizedAlignment') or event.get('normalized_alignment') or {}
+                        for character, start, duration in zip(marks.get('chars', []), marks.get('charStartTimesMs', marks.get('char_start_times_ms', [])),
+                                                               marks.get('charDurationsMs', marks.get('char_durations_ms', []))):
+                            alignment.append((chunk_start + (start + duration) / 1000, character))
+                        if event.get('audio'):
+                            pcm = base64.b64decode(event['audio'])
+                            if len(pcm) % 2:
+                                raise RuntimeError('Invalid PCM frame')
+                            # Small frames keep the output cancellation queue bounded to 100ms.
+                            for index in range(0, len(pcm), 960):
+                                if not self.gate.accepts(utterance_id):
+                                    break
+                                data = pcm[index:index + 960]
+                                await self.source.capture_frame(rtc.AudioFrame(data, 24000, 1, len(data) // 2))
+                                sent_samples += len(data) // 2
+                                self.watermark.sent(utterance_id, len(data) // 2)
+                                if not started:
+                                    started = True
+                                    await self.event('playback-started', phase_id, seatId=message['seatId'], utteranceId=utterance_id)
+                                stamp = time.monotonic()
+                                if stamp - progress_at >= 0.25 and self.gate.accepts(utterance_id):
+                                    progress_at = stamp
+                                    prefix = completed_text(text, self.watermark.played(utterance_id, self.source.queued_duration), alignment)
+                                    if prefix and prefix != previous_prefix:
+                                        previous_prefix = prefix
+                                        await self.event('playback-progress', phase_id, seatId=message['seatId'], utteranceId=utterance_id, text=prefix)
+                        if event.get('is_final') or event.get('isFinal'):
+                            await self.source.wait_for_playout()
+                            finished = started and self.gate.accepts(utterance_id)
                             break
-                        data = pcm[index:index + 960]
-                        await self.source.capture_frame(rtc.AudioFrame(data, 24000, 1, len(data) // 2))
-                        sent_samples += len(data) // 2
-                        self.watermark.sent(utterance_id, len(data) // 2)
-                        if not started:
-                            started = True
-                            await self.event('playback-started', phase_id, seatId=message['seatId'], utteranceId=utterance_id)
-                        stamp = time.monotonic()
-                        if stamp - progress_at >= 0.25 and self.gate.accepts(utterance_id):
-                            progress_at = stamp
-                            prefix = completed_text(text, self.watermark.played(utterance_id, self.source.queued_duration), alignment)
-                            if prefix and prefix != previous_prefix:
-                                previous_prefix = prefix
-                                await self.event('playback-progress', phase_id, seatId=message['seatId'], utteranceId=utterance_id, text=prefix)
-                if event.get('is_final') or event.get('isFinal'):
-                    await self.source.wait_for_playout()
-                    finished = started and self.gate.accepts(utterance_id)
-                    break
+                    if not retry_fresh:
+                        break
+                except websockets.exceptions.ConnectionClosed:
+                    if attempt == 0 and not started and self.gate.accepts(utterance_id) and not self.closed and phase_id == self.phase_id:
+                        LOG.warning('ElevenLabs TTS connection closed before playback; retrying on a fresh connection')
+                    else:
+                        raise
+                await self.tts.release(message['voiceId'], broken=True)
+                socket = None
+                await self.tts.drain_idle()
+                sibling_rooms = getattr(self.controller, 'rooms', None)
+                if isinstance(sibling_rooms, dict):
+                    for (room_code, _), existing in list(sibling_rooms.items()):
+                        if room_code == self.code and existing is not self:
+                            await existing.tts.drain_idle()
+                await asyncio.sleep(TTS_RETRY_DELAY_SECONDS)
+                if not self.gate.accepts(utterance_id) or self.closed or phase_id != self.phase_id:
+                    return
         except asyncio.CancelledError:
             raise
         except Exception:

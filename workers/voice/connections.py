@@ -13,7 +13,7 @@ class Entry:
 
 
 class VoiceConnections:
-    def __init__(self, connector, capacity=2, idle_seconds=8):
+    def __init__(self, connector, capacity=2, idle_seconds=5):
         self.connector, self.capacity, self.idle_seconds = connector, capacity, idle_seconds
         self.entries = {}
         self.lock = asyncio.Lock()
@@ -88,6 +88,14 @@ class VoiceConnections:
                             await self._close_entry(entry)
         except asyncio.CancelledError:
             pass
+
+    async def drain_idle(self):
+        async with self.lock:
+            idle = [(voice_id, entry) for voice_id, entry in list(self.entries.items()) if not entry.busy]
+            for voice_id, _ in idle:
+                self.entries.pop(voice_id, None)
+        if idle:
+            await asyncio.gather(*(self._close_entry(entry) for _, entry in idle), return_exceptions=True)
 
     async def close(self):
         self.closed = True
