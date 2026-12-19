@@ -19,11 +19,37 @@ export class MemoryRoomStore implements RoomStore {
       if (!stored) return undefined
       const room = structuredClone(stored)
       const value = update(room)
-      this.rooms.set(code, structuredClone(room))
+      if (room.closed) {
+        this.rooms.delete(code)
+        this.leases.delete(code)
+        for (const [key, ticket] of this.tickets) if (ticket.code === code) this.tickets.delete(key)
+      } else {
+        this.rooms.set(code, structuredClone(room))
+      }
       return { room, value }
     })
     this.locks.set(code, task)
     try { return await task } finally { if (this.locks.get(code) === task) this.locks.delete(code) }
+  }
+  async delete(code: string) {
+    const existed = this.rooms.delete(code)
+    this.leases.delete(code)
+    for (const [key, ticket] of this.tickets) if (ticket.code === code) this.tickets.delete(key)
+    return existed
+  }
+  async purgeExpired(now: number) {
+    const removed: string[] = []
+    for (const [code, room] of this.rooms) {
+      if (room.closed || room.expiresAt <= now) {
+        this.rooms.delete(code)
+        this.leases.delete(code)
+        removed.push(code)
+      }
+    }
+    for (const [key, ticket] of this.tickets) {
+      if (ticket.expiresAt <= now || !this.rooms.has(ticket.code)) this.tickets.delete(key)
+    }
+    return removed
   }
   async ticket(hash: string, ticket: SocketTicket) {
     this.tickets.set(hash, structuredClone(ticket))
@@ -70,6 +96,7 @@ export class PostgresRoomStore implements RoomStore {
             hash text PRIMARY KEY, code text NOT NULL, guest_hash text NOT NULL, expires_at bigint NOT NULL
           );
           CREATE INDEX IF NOT EXISTS mafia_room_tickets_expiry ON mafia_room_tickets(expires_at);
+          CREATE INDEX IF NOT EXISTS mafia_room_tickets_code ON mafia_room_tickets(code);
         `)
         await client.query('COMMIT')
       } catch (error) {
@@ -105,12 +132,49 @@ export class PostgresRoomStore implements RoomStore {
       const room = existing.state
       const before = JSON.stringify(room)
       const value = update(room)
-      const after = JSON.stringify(room)
-      if (before !== after) {
-        await client.query('UPDATE mafia_rooms SET state=$2,expires_at=$3,version=version+1 WHERE code=$1 AND version=$4', [code, after, room.expiresAt, existing.version])
+      if (room.closed) {
+        await client.query('DELETE FROM mafia_rooms WHERE code=$1', [code])
+        await client.query('DELETE FROM mafia_room_tickets WHERE code=$1', [code])
+      } else {
+        const after = JSON.stringify(room)
+        if (before !== after) {
+          await client.query('UPDATE mafia_rooms SET state=$2,expires_at=$3,version=version+1 WHERE code=$1 AND version=$4', [code, after, room.expiresAt, existing.version])
+        }
       }
       await client.query('COMMIT')
       return { room, value }
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined); throw error
+    } finally { client.release() }
+  }
+  async delete(code: string) {
+    await this.ready()
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      const result = await client.query('DELETE FROM mafia_rooms WHERE code=$1', [code])
+      await client.query('DELETE FROM mafia_room_tickets WHERE code=$1', [code])
+      await client.query('COMMIT')
+      return (result.rowCount ?? 0) > 0
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined); throw error
+    } finally { client.release() }
+  }
+  async purgeExpired(now: number) {
+    await this.ready()
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      const removed = await client.query<{ code: string }>(
+        "DELETE FROM mafia_rooms WHERE expires_at<=$1 OR COALESCE((state->>'closed')::boolean,false)=true RETURNING code",
+        [now],
+      )
+      await client.query(
+        'DELETE FROM mafia_room_tickets WHERE expires_at<=$1 OR NOT EXISTS (SELECT 1 FROM mafia_rooms WHERE mafia_rooms.code=mafia_room_tickets.code)',
+        [now],
+      )
+      await client.query('COMMIT')
+      return removed.rows.map(row => row.code)
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined); throw error
     } finally { client.release() }

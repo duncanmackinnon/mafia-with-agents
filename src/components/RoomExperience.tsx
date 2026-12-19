@@ -479,6 +479,7 @@ export function RoomExperience(props: RoomExperienceProps) {
   const selectedTarget = selection?.phaseId === room.phaseId ? selection.seatId : ''
   const connected = connection === 'connected'
   const lobby = room.phase === 'lobby'
+  const hasOtherHumans = room.seats.some((seat) => seat.isHuman && seat.id !== self.seatId && (lobby || seat.controller !== 'proxy'))
   const canSelect = !pending && connected && !room.suspended && !self.submitted && ((room.phase === 'night' && self.capabilities.night) || (room.phase === 'vote' && self.capabilities.vote))
   const votes = room.votes.reduce<Record<string, number>>((counts, vote) => ({ ...counts, [vote.targetId]: (counts[vote.targetId] ?? 0) + 1 }), {})
   const investigationsBySeat = new Map(self.investigations.map((item) => [item.targetId, item.result]))
@@ -510,7 +511,7 @@ export function RoomExperience(props: RoomExperienceProps) {
     <AudioSettings {...props} waitingForMatch={lobby && room.voice.enabled && room.voice.available && room.budget.mode === 'enhanced'} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     <Rules open={rulesOpen} onClose={() => setRulesOpen(false)} />
     <Dialog open={recordOpen} onClose={() => setRecordOpen(false)} title="Town record" className="record-dialog"><TownRecord key={room.gameId} events={room.transcript} showHeading={false} /></Dialog>
-    <Dialog open={leaveOpen} onClose={() => setLeaveOpen(false)} title="Leave this room?" className="leave-dialog"><p className="dialog-intro">{localRoom ? 'You’ll return to game setup.' : lobby ? 'You can use the invite to join again.' : 'The game will continue for the other players.'}</p>{error && <p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" className="button button-subtle" onClick={() => setLeaveOpen(false)}>Stay in room</button><button type="button" className="button button-coral" disabled={pending} onClick={() => void Promise.resolve(onLeave()).catch(() => undefined)}>Leave room</button></div></Dialog>
+    <Dialog open={leaveOpen} onClose={() => setLeaveOpen(false)} title="Leave this room?" className="leave-dialog"><p className="dialog-intro">{localRoom ? 'You’ll return to game setup.' : !hasOtherHumans ? 'No other human players are at the table, so leaving will close this room.' : lobby ? 'You can use the invite to join again.' : 'The game will continue for the other players.'}</p>{error && <p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><button type="button" className="button button-subtle" onClick={() => setLeaveOpen(false)}>Stay in room</button><button type="button" className="button button-coral" disabled={pending} onClick={() => void Promise.resolve(onLeave()).catch(() => undefined)}>Leave room</button></div></Dialog>
   </div>
 }
 

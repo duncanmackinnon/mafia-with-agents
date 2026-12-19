@@ -47,7 +47,7 @@ Media is admitted in short leases, TTS by submitted characters, and transcriptio
 Promote each switch separately after recording evidence in `docs/RELEASE-CHECKS.md`:
 
 - **Security/rules:** legal simultaneous actions, secret projections, actor forgery, ticket replay, prompt injection, private-memory isolation, night secrecy and cached media-token restrictions.
-- **Recovery:** 30-second host transfer, 90-second proxy/reclaim, preserved committed choices, all-offline immediate suspension, two-hour recovery, coordinator/worker restart, stale work and exclusive speaker ownership.
+- **Recovery:** 30-second host transfer, 90-second proxy/reclaim, preserved committed choices, all-offline immediate suspension, 30-second empty-room reconnect grace and database cleanup, coordinator/worker restart, stale work and exclusive speaker ownership.
 - **UI:** complete games at390px,768px and desktop; keyboard-only controls; reduced motion; readable contrast; blocked microphone and exhausted budget.
 - **Cost:** concurrent model/media admission, billing increments, physical retries, unknown outcomes, retained in-flight charges and paid shutdown before the configured limit.
 - **Latency:** measure audible meaningful output at listeners, not the first generated token or provider audio byte. Warm response median≤1.5s/P95≤3s; cold first response P95≤5s; interruption P95≤400ms; bot handoff P95≤1.2s. Report actual sample sizes, regions, devices, fallback frequency and cold/warm splits.

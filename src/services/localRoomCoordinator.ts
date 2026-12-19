@@ -165,18 +165,20 @@ function loadRoomsMap(): Record<string, StoredRoom> {
 
 function saveRoom(room: StoredRoom): void {
   const normalized = room.code.toUpperCase()
-  memoryRooms.set(normalized, structuredClone(room))
   try {
     const map = loadRoomsMap()
     const now = Date.now()
     for (const [key, entry] of Object.entries(map)) {
       if (entry.closed || entry.expiresAt <= now) delete map[key]
     }
-    map[normalized] = room
+    if (room.closed) delete map[normalized]
+    else map[normalized] = room
     localStorage.setItem(ROOMS_STORAGE_KEY, JSON.stringify(map))
   } catch {
     /* Keep functioning in-memory when storage quota is unavailable. */
   }
+  if (room.closed) memoryRooms.delete(normalized)
+  else memoryRooms.set(normalized, structuredClone(room))
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       const ch = new BroadcastChannel(CHANNEL_NAME)
@@ -496,7 +498,7 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
 
   const currentGameId = room.game?.id ?? null
   const currentPhaseId = room.game?.phaseId ?? `${room.id}:lobby`
-  if (command.gameId !== currentGameId || command.phaseId !== currentPhaseId) {
+  if (command.type !== 'leave' && (command.gameId !== currentGameId || command.phaseId !== currentPhaseId)) {
     throw new LocalCoordinatorError('The phase changed. Your table has been refreshed; choose again.', 409)
   }
 
@@ -589,7 +591,7 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
       if (room.hostId === member.id) {
         room.hostId = room.members.find((item) => !item.leftAt)?.id ?? room.hostId
       }
-      if (!game && room.members.every((item) => item.leftAt)) room.closed = true
+      if (room.members.every((item) => item.leftAt)) room.closed = true
     }
   } catch (cause) {
     if (cause instanceof GameRuleError) {

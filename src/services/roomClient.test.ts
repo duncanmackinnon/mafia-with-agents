@@ -122,6 +122,15 @@ describe('authenticated room transport', () => {
     await act(async () => result.current.leave())
     expect(result.current.snapshot).toBeNull()
   })
+  it('exits cleanly if the room was already cleared before leave finishes', async () => {
+    const { result } = await connected()
+    fetchMock.mockResolvedValueOnce(response({ error: 'That room was not found.', code: 'ROOM_NOT_FOUND' }, 404))
+    await act(async () => result.current.leave())
+    expect(result.current.snapshot).toBeNull()
+    expect(result.current.connection).toBe('offline')
+    expect(result.current.error).toBe('')
+    expect(sessionStorage.getItem('mafia.room')).toBeNull()
+  })
   it('keeps the welcome screen usable after an invalid room response', async () => {
     fetchMock.mockResolvedValueOnce(response({ snapshot: null }))
     const { result } = renderHook(useRoomClient)

@@ -46,6 +46,30 @@ describe.skipIf(!databaseUrl)('real Postgres durability and concurrent ownership
       expect(restored.game).toEqual(game)
       expect(restored.commandReceipts).toEqual(room.commandReceipts)
       expect(restored.agentRuntimeState).toEqual(room.agentRuntimeState)
+
+      await stores[0].ticket(`ticket-${code}`, { code, guestHash: 'guest-hash', expiresAt: now + 60_000 })
+      const closed = await stores[0].transaction(code, (state) => { state.closed = true; return 'closed' })
+      expect(closed?.value).toBe('closed')
+      expect(await stores[0].read(code)).toBeUndefined()
+      expect(await stores[0].consumeTicket(`ticket-${code}`, now)).toBeUndefined()
+
+      const expiredCode = `exp-${randomUUID()}`
+      const activeCode = `act-${randomUUID()}`
+      await stores[0].create({ ...structuredClone(room), id: randomUUID(), code: expiredCode, expiresAt: now - 1 })
+      await stores[0].create({ ...structuredClone(room), id: randomUUID(), code: activeCode, expiresAt: now + 600_000 })
+      await stores[0].ticket(`ticket-${expiredCode}`, { code: expiredCode, guestHash: 'guest-hash', expiresAt: now + 60_000 })
+      try {
+        const purged = await stores[0].purgeExpired(now)
+        expect(purged).toContain(expiredCode)
+        expect(await stores[0].read(expiredCode)).toBeUndefined()
+        expect(await stores[0].consumeTicket(`ticket-${expiredCode}`, now)).toBeUndefined()
+        expect(await stores[0].read(activeCode)).toBeDefined()
+        expect(await stores[0].delete(activeCode)).toBe(true)
+        expect(await stores[0].read(activeCode)).toBeUndefined()
+      } finally {
+        await stores[0].delete(expiredCode)
+        await stores[0].delete(activeCode)
+      }
     } finally {
       await Promise.all(stores.map((store) => store.close()))
       const cleanup = new Pool({ connectionString: databaseUrl })

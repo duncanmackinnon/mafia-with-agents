@@ -21,6 +21,7 @@ if (existsSync(distDir)) {
 if (process.env.NODE_ENV === 'production' && !process.env.DATABASE_URL) throw new Error('DATABASE_URL is required for durable production rooms.')
 const server = createServer(app)
 // Fail startup if durable state cannot be initialized; never serve an ephemeral production room.
+await roomService.store.purgeExpired(Date.now())
 await roomService.store.list(Date.now())
 await prepareGameRuntime()
 roomService.attachWebSockets(server)

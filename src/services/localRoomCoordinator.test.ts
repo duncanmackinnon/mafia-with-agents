@@ -63,6 +63,15 @@ describe('local browser room coordinator', () => {
 
     const restored = getLocalRoomSnapshot(started.room.code)
     expect(restored.self.role).toBe(started.self.role)
+
+    applyLocalRoomCommand(started.room.code, {
+      commandId: crypto.randomUUID(),
+      gameId: started.room.gameId,
+      phaseId: afterAck.room.phaseId,
+      type: 'leave',
+    })
+    expect(() => getLocalRoomSnapshot(started.room.code)).toThrow(/expired/i)
+    expect(localStorage.getItem('mafia.local.rooms.v1')).toBe('{}')
   })
 
   it('falls back seamlessly in useRoomClient when /api/rooms returns 503 COORDINATOR_UNCONFIGURED', async () => {

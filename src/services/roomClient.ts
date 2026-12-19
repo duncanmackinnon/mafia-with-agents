@@ -261,7 +261,13 @@ export function useRoomClient() {
 
   const leave = useCallback(async () => {
     const state = current.current
-    if (state && connection === 'connected') await command({ type: 'leave' })
+    if (state && connection === 'connected') {
+      try {
+        await command({ type: 'leave' })
+      } catch (cause) {
+        if (!(cause instanceof RoomRequestError && [403, 404, 410].includes(cause.status))) throw cause
+      }
+    }
     lifecycleEpoch.current++; activeOperation.current++; busy.current = false; setPending(false)
     setLocalRoomMode(false)
     rememberRoom('')

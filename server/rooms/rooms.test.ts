@@ -9,7 +9,7 @@ import type { StoredRoom } from './model.js'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!() })
-async function fixture(options: { playerCount?: 6 | 12 } & Pick<RoomServiceOptions, 'voiceAvailable' | 'onSpeech' | 'onSpeechCancelled' | 'agentPolicy'> = {}) {
+async function fixture(options: { playerCount?: 6 | 12 } & Pick<RoomServiceOptions, 'voiceAvailable' | 'onSpeech' | 'onSpeechCancelled' | 'onMediaPermissions' | 'onRoomClosed' | 'agentPolicy' | 'maxRooms' | 'emptyRoomGraceMs'> = {}) {
   let time = 1_000_000
   const store = new MemoryRoomStore()
   const errors: unknown[] = []
@@ -245,7 +245,7 @@ describe('private room service', () => {
     expect(stored.members[0].proxy).toBe(false)
     expect(stored.game!.ballots[stored.members[0].id]).toBe(stored.game!.players[2].id)
   })
-  it('freezes an empty room and restores its remaining phase time on reconnect', async () => {
+  it('freezes an empty room during the reconnect grace period and restores its remaining phase time on reconnect', async () => {
     const f = await fixture(); const room = await f.begin()
     const deadline = f.now() + 45_000
     await f.store.transaction(room.code, current => {
@@ -256,7 +256,7 @@ describe('private room service', () => {
     let stored = (await f.store.read(room.code))!
     expect(stored.suspendedAt).toBe(f.now())
     const remaining = deadline - f.now()
-    f.setTime(f.now() + 91_000); await f.service.tick(); await flush()
+    f.setTime(f.now() + 20_000); await f.service.tick(); await flush()
     stored = (await f.store.read(room.code))!
     expect(stored.game!.phase).toBe('night')
     expect(stored.game!.nightActions).toEqual({})
@@ -264,6 +264,150 @@ describe('private room service', () => {
     await f.refresh(f.first)
     stored = (await f.store.read(room.code))!
     expect(stored.suspendedAt).toBeUndefined(); expect(stored.game!.deadline).toBe(f.now() + remaining)
+  })
+  it('clears a lobby room immediately from the store once the last human leaves', async () => {
+    const closedRooms: string[] = []
+    const mediaStops: string[] = []
+    const f = await fixture({
+      maxRooms: 1,
+      onRoomClosed: ({ code }) => { closedRooms.push(code) },
+      onMediaPermissions: (event) => { if (event.stopped) mediaStops.push(event.code) },
+    })
+    const code = f.first.snapshot.room.code
+    const ticket = (await f.request(`/${code}/ticket`, f.first.cookie, {})).body.ticket!
+    const socket = new WebSocket(f.base.replace('http', 'ws') + '/api/rooms/socket')
+    await new Promise<void>(resolve => socket.on('open', resolve))
+    const firstSnapshot = new Promise<void>(resolve => socket.once('message', () => resolve()))
+    socket.send(JSON.stringify({ type: 'auth', ticket }))
+    await firstSnapshot
+    const socketClosed = new Promise<number>(resolve => socket.once('close', closeCode => resolve(closeCode)))
+    const extraTicket = (await f.request(`/${code}/ticket`, f.first.cookie, {})).body.ticket!
+
+    const left = await f.command(f.first, { type: 'leave' })
+    expect(left.status).toBe(200)
+    expect(await socketClosed).toBe(1008)
+    expect(await f.store.read(code)).toBeUndefined()
+    expect(await f.store.list(f.now())).toEqual([])
+    expect(closedRooms).toEqual([code])
+    expect(mediaStops).toContain(code)
+    expect((await f.request(`/${code}`, f.first.cookie)).status).toBe(404)
+    expect((await f.request('/join', undefined, { name: 'Charlie', avatarId: 'theo', code })).status).toBe(404)
+
+    const replaySocket = new WebSocket(f.base.replace('http', 'ws') + '/api/rooms/socket')
+    await new Promise<void>(resolve => replaySocket.on('open', resolve))
+    const rejected = new Promise<number>(resolve => replaySocket.once('close', closeCode => resolve(closeCode)))
+    replaySocket.send(JSON.stringify({ type: 'auth', ticket: extraTicket }))
+    expect(await rejected).toBe(1008)
+
+    const replacement = await f.request('', f.first.cookie, { name: 'Alice', avatarId: 'mara', playerCount: 6, mode: 'online', voiceEnabled: false })
+    expect(replacement.status).toBe(201)
+    expect(f.errors).toEqual([])
+  })
+  it('keeps an active match alive while one human remains and clears it immediately when the last human leaves', async () => {
+    const closedRooms: string[] = []
+    let aborted = false
+    const f = await fixture({
+      maxRooms: 1,
+      onRoomClosed: ({ code }) => { closedRooms.push(code) },
+      agentPolicy: (_observation, context) => new Promise(() => { context.signal.addEventListener('abort', () => { aborted = true }) }),
+    })
+    const bob = await f.join()
+    const started = await f.begin([f.first, bob])
+    await f.store.transaction(started.code, room => {
+      room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000; room.nextAgentAt = f.now()
+    })
+    await f.refresh(f.first); await f.refresh(bob)
+    await f.service.tick(); f.setTime(f.now() + 1100); await f.refresh(f.first); await f.refresh(bob); await f.service.tick(); await flush()
+
+    const aliceLeft = await f.command(f.first, { type: 'leave' })
+    expect(aliceLeft.status).toBe(200)
+    const afterAlice = (await f.store.read(started.code))!
+    expect(afterAlice).toBeDefined()
+    expect(afterAlice.hostId).toBe(bob.snapshot.self.seatId)
+    expect(closedRooms).toEqual([])
+
+    const staleBob = { ...bob, snapshot: { ...bob.snapshot, room: { ...bob.snapshot.room, phaseId: 'earlier-phase' } } }
+    const bobLeft = await f.command(staleBob, { type: 'leave' })
+    expect(bobLeft.status).toBe(200)
+    expect(await f.store.read(started.code)).toBeUndefined()
+    expect(await f.store.list(f.now())).toEqual([])
+    expect(closedRooms).toEqual([started.code])
+    expect(aborted).toBe(true)
+
+    const replacement = await f.request('', bob.cookie, { name: 'Bob', avatarId: 'theo', playerCount: 6, mode: 'online', voiceEnabled: false })
+    expect(replacement.status).toBe(201)
+    expect(f.errors).toEqual([])
+  })
+  it('clears a disconnected lobby or game after the 30-second grace period while preserving quick reloads', async () => {
+    for (const started of [false, true]) {
+      const closedRooms: string[] = []
+      const f = await fixture({ onRoomClosed: ({ code }) => { closedRooms.push(code) } })
+      if (started) await f.begin()
+      const code = f.first.snapshot.room.code
+      const ticket = (await f.request(`/${code}/ticket`, f.first.cookie, {})).body.ticket!
+      const socket = new WebSocket(f.base.replace('http', 'ws') + '/api/rooms/socket')
+      await new Promise<void>(resolve => socket.on('open', resolve))
+      const received = new Promise<void>(resolve => socket.once('message', () => resolve()))
+      socket.send(JSON.stringify({ type: 'auth', ticket }))
+      await received
+
+      const closed = new Promise<void>(resolve => socket.once('close', () => resolve()))
+      socket.close()
+      await closed
+      await flush()
+
+      const duringGrace = (await f.store.read(code))!
+      expect(duringGrace).toBeDefined()
+      expect(duringGrace.expiresAt).toBe(f.now() + 30_000)
+      if (started) expect(duringGrace.suspendedAt).toBe(f.now())
+
+      f.setTime(f.now() + 29_000); await f.service.tick()
+      expect(await f.store.read(code)).toBeDefined()
+      expect(closedRooms).toEqual([])
+
+      f.setTime(f.now() + 1_000); await f.service.tick()
+      expect(await f.store.read(code)).toBeUndefined()
+      expect(await f.store.list(f.now())).toEqual([])
+      expect(closedRooms).toEqual([code])
+      expect((await f.request(`/${code}`, f.first.cookie)).status).toBe(404)
+      expect(f.errors).toEqual([])
+    }
+  })
+  it('handles mixed leave and disconnect states according to remaining human grace windows', async () => {
+    const f1 = await fixture(); const bob1 = await f1.join(); await f1.begin([f1.first, bob1])
+    await f1.store.transaction(f1.first.snapshot.room.code, room => { room.members[1].disconnectedAt = f1.now() })
+    f1.setTime(f1.now() + 31_000); await f1.refresh(f1.first)
+    expect((await f1.command(f1.first, { type: 'leave' })).status).toBe(200)
+    expect(await f1.store.read(f1.first.snapshot.room.code)).toBeUndefined()
+
+    const f2 = await fixture(); const bob2 = await f2.join(); await f2.begin([f2.first, bob2])
+    const disconnectedAt = f2.now()
+    await f2.store.transaction(f2.first.snapshot.room.code, room => { room.members[1].disconnectedAt = disconnectedAt })
+    f2.setTime(disconnectedAt + 5_000); await f2.refresh(f2.first)
+    expect((await f2.command(f2.first, { type: 'leave' })).status).toBe(200)
+    const waiting = (await f2.store.read(f2.first.snapshot.room.code))!
+    expect(waiting).toBeDefined()
+    expect(waiting.hostId).toBe(bob2.snapshot.self.seatId)
+    expect(waiting.suspendedAt).toBe(disconnectedAt + 5_000)
+    expect(waiting.expiresAt).toBe(disconnectedAt + 30_000)
+
+    f2.setTime(disconnectedAt + 30_000); await f2.service.tick()
+    expect(await f2.store.read(f2.first.snapshot.room.code)).toBeUndefined()
+  })
+  it('purges pre-existing closed or expired rooms on tick', async () => {
+    const closedRooms: string[] = []
+    const f = await fixture({ onRoomClosed: ({ code }) => { closedRooms.push(code) } })
+    const template = (await f.store.read(f.first.snapshot.room.code))!
+    await f.store.create({ ...structuredClone(template), id: randomUUID(), code: 'CLOSED1', closed: true })
+    await f.store.create({ ...structuredClone(template), id: randomUUID(), code: 'EXPIRE1', expiresAt: f.now() - 1 })
+    await f.store.ticket('orphan-ticket', { code: 'CLOSED1', guestHash: 'guest', expiresAt: f.now() + 60_000 })
+
+    await f.service.tick()
+    expect(await f.store.read('CLOSED1')).toBeUndefined()
+    expect(await f.store.read('EXPIRE1')).toBeUndefined()
+    expect(await f.store.consumeTicket('orphan-ticket', f.now())).toBeUndefined()
+    expect(closedRooms.sort()).toEqual(['CLOSED1', 'EXPIRE1'])
+    expect(await f.store.read(f.first.snapshot.room.code)).toBeDefined()
   })
   it('does not put unplayed voice text in public events, captions, or AI observations', async () => {
     let speech: RoomSpeech | undefined

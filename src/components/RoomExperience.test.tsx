@@ -341,4 +341,16 @@ describe('Mafia room experience', () => {
     expect(screen.queryByRole('button', { name: 'Select Alice, yourself' })).toBeNull()
     expect(screen.getByText(/cannot protect yourself two nights in a row/i)).toBeTruthy()
   })
+
+  it('tells the last human that leaving closes the room, and other humans that the game continues', () => {
+    const multi = fixture('discussion')
+    const { rerender } = render(<RoomExperience {...props(multi)} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Leave room' }))
+    expect(within(screen.getByRole('dialog', { name: 'Leave this room?' })).getByText('The game will continue for the other players.')).toBeTruthy()
+
+    const solo = fixture('discussion')
+    solo.room.seats[1].controller = 'proxy'
+    rerender(<RoomExperience {...props(solo)} />)
+    expect(within(screen.getByRole('dialog', { name: 'Leave this room?' })).getByText(/leaving will close this room/i)).toBeTruthy()
+  })
 })

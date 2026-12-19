@@ -57,6 +57,8 @@ export interface RoomStore {
   read(code: string): Promise<StoredRoom | undefined>
   list(now: number): Promise<StoredRoom[]>
   transaction<T>(code: string, update: (room: StoredRoom) => T): Promise<{ room: StoredRoom; value: T } | undefined>
+  delete(code: string): Promise<boolean>
+  purgeExpired(now: number): Promise<string[]>
   ticket(hash: string, ticket: SocketTicket): Promise<void>
   consumeTicket(hash: string, now: number): Promise<SocketTicket | undefined>
   lease(code: string, owner: string, now: number, ttl: number): Promise<RoomLease | undefined>

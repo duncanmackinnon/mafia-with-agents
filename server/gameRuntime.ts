@@ -90,6 +90,14 @@ export const roomService = createRoomService({
     voiceBridge.onSpeechCancelled(event)
   },
   onMediaPermissions: (event) => voiceBridge.onMediaPermissions(event),
+  onRoomClosed: (event) => {
+    for (const [id, entry] of runtimes) {
+      if (entry.code === event.code) {
+        entry.runtime.forgetGame(id)
+        runtimes.delete(id)
+      }
+    }
+  },
   onError: (error) => console.error('Room operation failed:', error instanceof Error ? error.message : 'Unknown error'),
 })
 voiceBridge.setHost(roomService)
