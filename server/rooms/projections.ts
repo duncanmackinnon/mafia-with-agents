@@ -1,4 +1,4 @@
-import { legalMatchTargets, type MatchEvent } from '../../src/domain/multiplayerEngine.js'
+import { legalMatchTargets, voteCallQuorum, type MatchEvent } from '../../src/domain/multiplayerEngine.js'
 import { ALL_PERSONAS, assignSeededAgentNames, seedFromText } from '../../src/domain/roster.js'
 import type { AgentObservation, PublicEvent, PublicSeat, RoomSnapshot, VoiceChannel } from '../../src/shared/rooms.js'
 import type { RoomMember, StoredRoom } from './model.js'
@@ -64,6 +64,12 @@ export function projectRoom(room: StoredRoom, viewerId: string, now: number, voi
       humanCaptions: phase === 'discussion' && !room.suspendedAt ? Object.entries(room.humanCaptions ?? {}).map(([seatId, text]) => ({ seatId, text })) : [],
       votes: game?.revealedVotes.map(vote => ({ ...vote })) ?? [],
       voteSubmissionCount: phase === 'vote' ? Object.keys(game!.ballots).length : 0,
+      ...(phase === 'discussion' && game && game.round >= 1
+        ? {
+            voteCallIds: [...(game.voteCalls ?? [])],
+            voteCallQuorum: voteCallQuorum(game.players.filter(p => p.alive).length),
+          }
+        : {}),
       ...(game?.winner ? { winner: game.winner } : {}), suspended: !!room.suspendedAt,
       voice: { enabled: room.voiceEnabled && room.budget.mode === 'enhanced', available: voiceAvailable },
       budget: { ...(phase === 'night' ? room.publicBudget ?? room.budget : room.budget), mode: room.budget.mode, ...(room.budget.reason ? { reason: room.budget.reason } : {}) },

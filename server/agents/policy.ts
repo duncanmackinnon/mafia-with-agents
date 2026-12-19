@@ -180,6 +180,87 @@ function shouldYieldDiscussion(observation: AgentObservation, memory: SeatMemory
   return !evaluateDiscussionEligibility(observation, memory).eligible
 }
 
+/**
+ * Deterministic belief-readiness check (P2-3 Option A):
+ * Returns true once this seat has enough converged belief state (or information saturation after yielding)
+ * to add its vote toward the majority Call-the-Vote quorum without cutting discussion off prematurely.
+ */
+export function isBeliefReadyToVote(
+  observation: AgentObservation,
+  memory: SeatMemory,
+  yielded = false,
+): boolean {
+  if (observation.phase !== 'discussion' || observation.round < 1 || isPrivateMafiaSpeech(observation)) return false
+  const living = observation.players.filter((player) => player.alive)
+  const livingIds = new Set(living.map((player) => player.id))
+  if (!livingIds.has(observation.seatId)) return false
+
+  const speechesToday = observation.publicEvents.filter(
+    (event) => event.phase === 'discussion' && event.round === observation.round && event.kind === 'speech' && event.speakerId,
+  )
+  const ownSpeechesToday = speechesToday.filter((event) => event.speakerId === observation.seatId).length
+  const distinctSpeakersToday = new Set(speechesToday.map((event) => event.speakerId)).size
+  if (ownSpeechesToday < 1) return false
+
+  const unansweredForSelf = (memory.openQuestions ?? []).filter(
+    (q) => !q.answered && q.round === observation.round && q.toId === observation.seatId && livingIds.has(q.fromId),
+  )
+  if (unansweredForSelf.length > 0) return false
+
+  const minSpeakers = Math.max(2, Math.ceil(living.length * 0.5))
+  const minSpeeches = Math.max(3, Math.ceil(living.length * 0.6))
+  if (speechesToday.length < minSpeeches && distinctSpeakersToday < minSpeakers) return false
+
+  // 1. Sheriff holding a living confirmed Mafia (and already spoke today to present it).
+  if (observation.ownKnowledge.role === 'sheriff'
+    && living.some((p) => p.id !== observation.seatId && observation.ownKnowledge.investigations[p.id] === 'mafia')) {
+    return true
+  }
+
+  // 2. Even-parity no-kill Day 1 with no contradictions once the table has chimed in.
+  if (memory.ledger?.rules.abstainRecommendedIfNoInfo
+    && !memory.contradictions.some((c) => livingIds.has(c.speakerId))
+    && distinctSpeakersToday >= minSpeakers) {
+    return true
+  }
+
+  // 3. Belief convergence: top suspect stands clearly above prior or average belief entropy has tightened.
+  const livingOthers = living.filter((p) => p.id !== observation.seatId)
+  const probs = livingOthers.map((p) => probability(memory, p.id))
+  if (probs.length >= 2) {
+    const maxP = Math.max(...probs)
+    const minP = Math.min(...probs)
+    const spread = maxP - minP
+    const prior = (memory.ledger?.counts.remainingMafia ?? 2) / Math.max(1, livingOthers.length)
+    const avgEntropy = probs.reduce((sum, p) => sum + entropy(p), 0) / probs.length
+    if ((maxP >= Math.max(0.55, prior + 0.16) && spread >= 0.22) || (avgEntropy <= 0.62 && spread >= 0.25)) {
+      return true
+    }
+  }
+
+  // 4. Information saturation: seat has yielded (nothing new / hit per-day cap) after a round of table talk.
+  if (yielded && (speechesToday.length >= living.length || distinctSpeakersToday >= minSpeakers)) {
+    return true
+  }
+
+  return false
+}
+
+/** Guards model-emitted readyToVote so a single early turn can't call the vote before the table speaks. */
+export function allowModelVoteCall(observation: AgentObservation, memory: SeatMemory): boolean {
+  if (observation.phase !== 'discussion' || observation.round < 1 || isPrivateMafiaSpeech(observation)) return false
+  const living = observation.players.filter((player) => player.alive)
+  const livingIds = new Set(living.map((player) => player.id))
+  const speechesToday = observation.publicEvents.filter(
+    (event) => event.phase === 'discussion' && event.round === observation.round && event.kind === 'speech' && event.speakerId,
+  )
+  const unansweredForSelf = (memory.openQuestions ?? []).filter(
+    (q) => !q.answered && q.round === observation.round && q.toId === observation.seatId && livingIds.has(q.fromId),
+  )
+  if (unansweredForSelf.length > 0) return false
+  return speechesToday.length >= Math.max(2, Math.floor(living.length * 0.5))
+}
+
 function pickNonRepeating(
   candidates: readonly string[],
   priorLines: readonly string[],
@@ -470,11 +551,34 @@ export function deterministicDecision(observation: AgentObservation, memory = up
       if (observation.ownKnowledge.mafiaMessages.some((event) => event.speakerId === observation.seatId && event.round === observation.round && event.text === speechIntent.text)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic' }
       return { ...decisionEnvelope(observation), action: { type: 'speak' }, speechIntent, beliefs: memory.beliefs, source: 'deterministic' }
     }
-    if (shouldYieldDiscussion(observation, memory)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'No new substantive evidence since this seat spoke; leave space for the table.' }
+    if (shouldYieldDiscussion(observation, memory)) {
+      return {
+        ...decisionEnvelope(observation),
+        action: { type: 'pass' },
+        ...(isBeliefReadyToVote(observation, memory, true) ? { readyToVote: true } : {}),
+        source: 'deterministic',
+        justification: 'No new substantive evidence since this seat spoke; leave space for the table.',
+      }
+    }
     const speechIntent = buildDeterministicSpeech(observation, memory)
     const priorSpeech = observation.publicEvents.filter((event) => event.kind === 'speech').map((event) => event.text)
-    if (!checkRepetition(speechIntent.text, priorSpeech).ok) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'Avoided repeating an earlier line in this game.' }
-    return { ...decisionEnvelope(observation), action: { type: 'speak' }, speechIntent, beliefs: memory.beliefs, source: 'deterministic' }
+    if (!checkRepetition(speechIntent.text, priorSpeech).ok) {
+      return {
+        ...decisionEnvelope(observation),
+        action: { type: 'pass' },
+        ...(isBeliefReadyToVote(observation, memory, true) ? { readyToVote: true } : {}),
+        source: 'deterministic',
+        justification: 'Avoided repeating an earlier line in this game.',
+      }
+    }
+    return {
+      ...decisionEnvelope(observation),
+      action: { type: 'speak' },
+      speechIntent,
+      ...(isBeliefReadyToVote(observation, memory, false) ? { readyToVote: true } : {}),
+      beliefs: memory.beliefs,
+      source: 'deterministic',
+    }
   }
   const actionType = legal.type
   const allowSelf = actionType === 'night' && observation.ownKnowledge.role === 'doctor'

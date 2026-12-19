@@ -119,6 +119,16 @@ Source of truth for design decisions made during Phase 1 (brief section 0.2).
   - *Option A (Dawn-only reflections for all seats):* Saves more (~50%), but drops the pre-Night Strategy Note refresh for Mafia/Sheriff/Doctor before Night actions.
   - *Option C (Keep Dawn + Verdict for all seats and raise 12-seat budget cap to \$5):* Exceeds the ~\$3/game target and still pays for unused Villager Verdict reflections.
 
+### P2-3: Majority "Call the vote" quorum (humans + agents)
+- **Decision:** How should living agents decide when to call the vote toward a majority table quorum (`> living / 2`) so one player cannot invoke the vote unilaterally and bots do not loop to fill remaining clock time?
+- **Chosen:** **Option A — Hybrid: model `readyToVote` boolean in `SPEECH_DECISION_SCHEMA` + deterministic belief-readiness fallback, advancing once a strict majority of living players (`Math.floor(living / 2) + 1`, humans + agents combined) call the vote** (keeping Round 0 `"Begin Night 1"` host-controlled).
+  - Any living human (host or guest, solo or multiplayer) can register their call-to-vote (`Call the vote`); no single person ends Day discussion unilaterally.
+  - Bots call the vote via the model's `readyToVote` flag (when speaking/passing) OR deterministic belief-readiness (clear belief separation / confirmed Sheriff check / no-kill Day 1 abstain consensus / information saturation after yielding), guarded against premature calls before the table has spoken and never cutting off an active speaker mid-sentence.
+- **Rejected:**
+  - *Option B (Pure deterministic belief-readiness):* Less sensitive to live conversational moments such as a fresh Sheriff counterclaim.
+  - *Option C (Model `readyToVote` only, no deterministic fallback):* Fails when bots yield early via the deterministic pass-gate (`nothing-new`) or run in offline mode.
+
+
 
 
 

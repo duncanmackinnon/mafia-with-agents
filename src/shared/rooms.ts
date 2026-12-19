@@ -66,6 +66,10 @@ export interface RoomView {
   humanCaptions?: { seatId: string; text: string }[]
   votes: { voterId: string; targetId: string }[]
   voteSubmissionCount: number
+  /** Living seat IDs that have called the vote during the current Day discussion. */
+  voteCallIds?: string[]
+  /** Majority count required to end Day discussion early and open the ballot. */
+  voteCallQuorum?: number
   winner?: Winner
   suspended: boolean
   voice: { enabled: boolean; available: boolean }
@@ -153,6 +157,8 @@ export interface AgentDecision {
   seatId: string
   action: { type: 'vote' | 'night' | 'speak' | 'pass'; targetId?: string }
   speechIntent?: PublicSpeechIntent
+  /** True when the agent considers discussion ready to move to a vote (P2-3 Option A). */
+  readyToVote?: boolean
   beliefs?: { targetId: string; mafiaProbability: number; evidenceIds: string[] }[]
   justification?: string
   source: 'model' | 'deterministic'

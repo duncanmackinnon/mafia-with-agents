@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { addSpeech, makeObservation } from '../../evals/tacticalCases.js'
 import { checkRepetition } from './repetition.js'
-import { addressesDeadPlayer, buildDeterministicSpeech, deterministicDecision, evaluateDiscussionEligibility, meaningfulDiscussionEvents, validateSpeechIntent } from './policy.js'
+import { addressesDeadPlayer, buildDeterministicSpeech, deterministicDecision, evaluateDiscussionEligibility, isBeliefReadyToVote, meaningfulDiscussionEvents, validateSpeechIntent } from './policy.js'
 import { updateSeatMemory } from './memory.js'
 import { AgentRuntime } from './runtime.js'
 
@@ -210,5 +210,23 @@ describe('Milestone 1: liveness, current-day filter, planKey safety, and duplica
     expect(validateSpeechIntent(obs, { text: 'I think June had a weak opener today.', evidenceIds: [], claimKind: 'public-evidence' })).toBe(false)
     // Display name must pass cleanly!
     expect(validateSpeechIntent(obs, { text: 'Olivia Bennett had a weak opener today—can you clarify?', evidenceIds: [], claimKind: 'question' })).toBe(true)
+  })
+
+  it('calls the vote only once table discussion and belief state are ready (P2-3 Option A)', () => {
+    const obs = makeObservation('sheriff', 0, 6)
+    obs.phase = 'discussion'
+    obs.round = 1
+    obs.legalActions = [{ type: 'speak', targetIds: [] }, { type: 'pass', targetIds: [] }]
+    obs.ownKnowledge.investigations[obs.players[2].id] = 'mafia'
+
+    // Before speaking today or before table talk, Sheriff must NOT prematurely call the vote.
+    expect(isBeliefReadyToVote(obs, updateSeatMemory(obs), false)).toBe(false)
+
+    // Once Sheriff and enough living seats have spoken today, Sheriff with confirmed Mafia is ready to call the vote.
+    addSpeech(obs, 0, `I am the Sheriff. I investigated ${obs.players[2].name} and found Mafia.`)
+    addSpeech(obs, 1, 'That is huge—let us hear the defense.')
+    addSpeech(obs, 2, 'I deny that claim.')
+    addSpeech(obs, 3, 'No counterclaim so far.')
+    expect(isBeliefReadyToVote(obs, updateSeatMemory(obs), false)).toBe(true)
   })
 })

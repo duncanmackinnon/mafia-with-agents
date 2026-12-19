@@ -4,6 +4,8 @@ import express from 'express'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 import { createRoomService, MemoryRoomStore, projectAgentObservation, projectRoom, type RoomService, type RoomServiceOptions, type RoomSpeech } from './index.js'
+import { advanceMatch } from '../../src/domain/multiplayerEngine.js'
+import { deterministicDecision } from '../agents/policy.js'
 import type { AgentDecision, AgentObservation, RoomAction, RoomSnapshot } from '../../src/shared/rooms.js'
 import type { StoredRoom } from './model.js'
 
@@ -930,6 +932,65 @@ describe('private room service', () => {
     await f.refresh(f.first); await f.refresh(bob)
     expect(bob.snapshot.room.transcript.some((event) => event.text === 'Tough break overnight. Any leads?')).toBe(true)
     expect(bob.snapshot.room.transcript.some((event) => event.text === day1Speech!.text)).toBe(true)
+    expect(f.errors).toEqual([])
+  })
+
+  it('requires a majority vote-call quorum (humans + agents) to end Day discussion early instead of allowing one player to invoke Vote', async () => {
+    const f = await fixture({
+      agentPolicy: async (observation) => {
+        if (observation.phase === 'discussion' && observation.round >= 1) {
+          return {
+            gameId: observation.gameId,
+            phaseId: observation.phaseId,
+            decisionWindowId: observation.decisionWindowId,
+            observationVersion: observation.observationVersion,
+            seatId: observation.seatId,
+            action: { type: 'speak' },
+            speechIntent: { text: `Seat ${observation.seatId.slice(-4)} ready for the ballot.`, evidenceIds: [], claimKind: 'public-evidence' },
+            readyToVote: true,
+            source: 'model',
+          }
+        }
+        return deterministicDecision(observation)
+      },
+    })
+    const bob = await f.join()
+    const started = await f.begin([f.first, bob])
+    // Advance cleanly from role-reveal -> round 0 -> night 1 -> dawn -> Day 1 discussion (all 6 alive, quorum = 4 of 6)
+    await f.store.transaction(started.code, (room) => {
+      const g = room.game!
+      advanceMatch(g, f.now() + 500)  // role-reveal -> round 0
+      advanceMatch(g, f.now() + 1000) // round 0 -> night 1
+      advanceMatch(g, f.now() + 2000) // night 1 -> dawn
+      advanceMatch(g, f.now() + 9000) // dawn -> day 1 discussion
+      room.floor = { status: 'idle' }
+      room.nextAgentAt = f.now() + 9000
+    })
+    f.setTime(f.now() + 10_000)
+    await f.refresh(f.first); await f.refresh(bob)
+    expect(f.first.snapshot.room.phase).toBe('discussion')
+    expect(f.first.snapshot.room.round).toBe(1)
+    expect(f.first.snapshot.room.voteCallQuorum).toBe(4)
+
+    // Single human (even host!) calling the vote must NOT unilaterally end Day 1 discussion.
+    expect((await f.command(f.first, { type: 'advance' })).status).toBe(200)
+    await f.refresh(f.first)
+    expect(f.first.snapshot.room.phase).toBe('discussion')
+    expect(f.first.snapshot.room.voteCallIds).toEqual([f.first.snapshot.self.seatId])
+
+    // Guest human can also call the vote (2 of 4 — still discussion).
+    expect((await f.command(bob, { type: 'advance' })).status).toBe(200)
+    await f.refresh(bob)
+    expect(bob.snapshot.room.phase).toBe('discussion')
+    expect(bob.snapshot.room.voteCallIds).toHaveLength(2)
+
+    // Acquire lease + let two agents speak with readyToVote=true -> reaches 4 of 6 quorum -> smoothly advances to Vote!
+    for (let i = 0; i < 4; i++) {
+      f.setTime(f.now() + 6000)
+      await f.service.tick(); await flush()
+    }
+    await f.refresh(f.first)
+    expect(f.first.snapshot.room.phase).toBe('vote')
     expect(f.errors).toEqual([])
   })
 })

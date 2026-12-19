@@ -5,14 +5,15 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import {
   addMatchEvent, advanceMatch, canAdvanceEarly, createMultiplayerMatch, GameRuleError,
-  legalMatchTargets, submitMatchAction, submitMatchSpeech,
+  hasVoteCallQuorum, legalMatchTargets, submitMatchAction, submitMatchSpeech, submitVoteCall,
 } from '../../src/domain/multiplayerEngine.js'
 import { rotatePersonaProfiles } from '../../src/domain/personalities.js'
 import { ALL_PERSONAS } from '../../src/domain/roster.js'
 import type { GamePhase } from '../../src/domain/types.js'
 import type { AgentDecision, AgentObservation, BudgetView, RoomCommand, RoomSnapshot, VoiceChannel } from '../../src/shared/rooms.js'
 import { createBudgetState, FREE_TEXT_NOTICE, GameBudget, type BudgetPurpose } from '../agents/budget.js'
-import { deterministicDecision } from '../agents/policy.js'
+import { updateSeatMemory } from '../agents/memory.js'
+import { deterministicDecision, isBeliefReadyToVote } from '../agents/policy.js'
 import type { RoomMember, RoomStore, StoredRoom } from './model.js'
 import { isPresent, projectAgentObservation, projectRoom, publicSeats } from './projections.js'
 import { MemoryRoomStore, PostgresRoomStore } from './store.js'
@@ -346,16 +347,32 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         if (!view.self.capabilities.acknowledge) throw new GameRuleError('WRONG_PHASE', 'Your role has already been acknowledged.')
         game!.acknowledged.push(member.id)
       } else if (command.type === 'advance') {
-        if (!game || member.id !== room.hostId || game.phase !== 'discussion') {
-          throw new GameRuleError('WRONG_PHASE', game?.round === 0 ? 'Only the host can start Night 1 during opening discussion.' : 'Only the host can call the vote during discussion.')
+        if (!game || game.phase !== 'discussion') {
+          throw new GameRuleError('WRONG_PHASE', 'You can only call the vote during discussion.')
         }
-        const enteringNight = game.round === 0
-        cancelledUtterance = room.floor.utteranceId
-        cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
-        advanceMatch(game, now()); cancelWork(room.code); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
-        clearMafiaVoiceState(room)
-        if (enteringNight) room.mafiaNextAgentAt = now() + 2500
-        room.nextAgentAt = now() + 500; room.speechCounts = {}; room.yieldedObservations = {}
+        if (game.round === 0) {
+          if (member.id !== room.hostId) {
+            throw new GameRuleError('WRONG_PHASE', 'Only the host can start Night 1 during opening discussion.')
+          }
+          cancelledUtterance = room.floor.utteranceId
+          cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
+          advanceMatch(game, now()); cancelWork(room.code); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+          clearMafiaVoiceState(room)
+          room.mafiaNextAgentAt = now() + 2500
+          room.nextAgentAt = now() + 500; room.speechCounts = {}; room.yieldedObservations = {}
+        } else {
+          // P2-3 Option A: any living player calls the vote toward majority quorum; no single player ends Day unilaterally.
+          const actor = game.players.find(player => player.id === member.id)
+          if (!actor?.alive) throw new GameRuleError('WRONG_PHASE', 'Only living players can call the vote during discussion.')
+          submitVoteCall(game, member.id)
+          if (hasVoteCallQuorum(game) && room.floor.status === 'idle' && !room.humanSpeakingIds.length) {
+            cancelledUtterance = room.floor.utteranceId
+            cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
+            advanceMatch(game, now()); cancelWork(room.code); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+            clearMafiaVoiceState(room)
+            room.nextAgentAt = now() + 500; room.speechCounts = {}; room.yieldedObservations = {}
+          }
+        }
       } else if (command.type === 'vote' || command.type === 'night') {
         if (!view.self.capabilities[command.type]) throw new GameRuleError('ACTION_UNAVAILABLE', 'That action is not available now.')
         submitMatchAction(game!, member.id, command.type, command.payload.targetId)
@@ -507,11 +524,13 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         }
         if (speaking) {
           if (current.humanSpeakingIds.length || now() - current.lastHumanSpeechAt < 400 || game.phase !== 'discussion') return undefined
+          const addedVoteCall = game.round >= 1 && decision.readyToVote ? submitVoteCall(game, seatId) : false
           const text = decision.action.type === 'speak' ? decision.speechIntent?.text.trim().slice(0, 1200) : undefined
           if (!text) {
             current.yieldedObservations ??= {}
             current.yieldedObservations[seatId] = observation.observationVersion
             current.nextAgentAt = now()
+            if (addedVoteCall) current.revision += 1
             return undefined
           }
           if (current.yieldedObservations) delete current.yieldedObservations[seatId]
@@ -588,8 +607,12 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       if (room.suspendedAt || !room.game) return
       for (const [id, speech] of Object.entries(room.pendingSpeeches ?? {})) if (now() - speech.createdAt > 120_000) delete room.pendingSpeeches![id]
       const game = room.game
-      const earlyAdvanceDelayMs = game.phase === 'night' ? 1500 : 3000
-      if ((game.deadline !== null && now() >= game.deadline) || (canAdvanceEarly(game) && now() - game.phaseStartedAt >= earlyAdvanceDelayMs)) {
+      if (room.floor.status !== 'idle' && now() >= room.nextAgentAt) { cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' }; room.revision += 1 }
+      const earlyAdvanceDelayMs = game.phase === 'night' ? 1500 : game.phase === 'discussion' ? 1200 : 3000
+      const canEarlyAdvanceNow = canAdvanceEarly(game)
+        && now() - game.phaseStartedAt >= earlyAdvanceDelayMs
+        && (game.phase !== 'discussion' || (room.floor.status === 'idle' && !room.humanSpeakingIds.length))
+      if ((game.deadline !== null && now() >= game.deadline) || canEarlyAdvanceNow) {
         cancelledUtterance = room.floor.utteranceId
         cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
         advanceMatch(game, now()); room.publicBudget = { ...room.budget }; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; clearMafiaVoiceState(room)
@@ -597,7 +620,6 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         room.nextAgentAt = now() + 800; room.speechCounts = {}; room.yieldedObservations = {}; room.revision += 1
         cancelWork(room.code)
       }
-      if (room.floor.status !== 'idle' && now() >= room.nextAgentAt) { cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' }; room.revision += 1 }
       if ((room.mafiaFloor?.status ?? 'idle') !== 'idle' && now() >= (room.mafiaNextAgentAt ?? 0)) {
         cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
         room.mafiaFloor = { status: 'idle' }
@@ -664,13 +686,37 @@ export function createRoomService(options: RoomServiceOptions = {}) {
           .sort((a, b) => (room.mafiaSpeechCounts?.[a.id] ?? 0) - (room.mafiaSpeechCounts?.[b.id] ?? 0) || a.id.localeCompare(b.id))
         if (ordered[0]) void launchAgent(room, ordered[0].id, true, lease.epoch, 'mafia')
       }
-    } else if (room.game.phase === 'discussion' && !room.humanSpeakingIds.length && room.floor.status === 'idle' && now() >= room.nextAgentAt && now() - room.lastHumanSpeechAt >= 400) {
+    } else if (room.game.phase === 'discussion' && !canAdvanceEarly(room.game) && !room.humanSpeakingIds.length && room.floor.status === 'idle' && now() >= room.nextAgentAt && now() - room.lastHumanSpeechAt >= 400) {
       const lastHuman = [...room.game.events].reverse().find(event => event.audience === 'public' && event.speakerId && room.game!.players.some(player => player.id === event.speakerId && player.isHuman))
       const ordered = actors.filter(actor => room.yieldedObservations?.[actor.id] !== projectAgentObservation(room, actor.id, now()).observationVersion).sort((a, b) => {
         const direct = Number(!!lastHuman?.text.toLowerCase().includes(b.name.toLowerCase().split(' ')[0])) - Number(!!lastHuman?.text.toLowerCase().includes(a.name.toLowerCase().split(' ')[0]))
         return (a.id !== room.lastAgentSeatId && b.id !== room.lastAgentSeatId ? direct : 0) || (room.speechCounts[a.id] ?? 0) - (room.speechCounts[b.id] ?? 0) || a.id.localeCompare(b.id)
       })
       if (ordered[0]) void launchAgent(room, ordered[0].id, true, lease.epoch)
+      else if (room.game.round >= 1) {
+        // When every living bot has yielded and the table stays quiet, let ready bots register vote calls toward quorum.
+        const lastSpeechAt = [...room.game.events].reverse().find(e => e.audience === 'public' && e.kind === 'speech' && e.round === room.game!.round)?.createdAt ?? room.game.phaseStartedAt
+        if (now() - lastSpeechAt >= 8_000 && now() - room.game.phaseStartedAt >= 20_000) {
+          const readyIds = actors
+            .filter(actor => !(room.game!.voteCalls ?? []).includes(actor.id))
+            .filter(actor => {
+              const obs = projectAgentObservation(room, actor.id, now())
+              return isBeliefReadyToVote(obs, updateSeatMemory(obs), true)
+            })
+            .map(actor => actor.id)
+          if (readyIds.length) {
+            const updated = await store.transaction(room.code, current => {
+              const g = current.game
+              if (!g || g.phaseId !== room.game!.phaseId || g.phase !== 'discussion' || g.round < 1) return false
+              let changed = false
+              for (const id of readyIds) if (submitVoteCall(g, id)) changed = true
+              if (changed) current.revision += 1
+              return changed
+            })
+            if (updated?.value) broadcast(updated.room)
+          }
+        }
+      }
     }
   }
   async function purgeExpiredRooms() {

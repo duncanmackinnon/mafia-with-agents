@@ -429,4 +429,26 @@ describe('Mafia room experience', () => {
     const daySpotlight = container.querySelector('.table-spotlight')!
     expect(within(daySpotlight as HTMLElement).queryByText(/Opening talk line/)).toBeNull()
   })
+
+  it('shows majority Call the vote quorum progress to every living human during Day discussion and disables after calling', () => {
+    const day1 = fixture('discussion')
+    day1.room.round = 1
+    day1.self.seatId = 'bob' // non-host living human
+    day1.room.voteCallIds = ['agent-1', 'agent-2']
+    day1.room.voteCallQuorum = 4
+    const input = props(day1)
+    const { rerender } = render(<RoomExperience {...input} />)
+    expect(screen.getByText(/2 of 4 ready to vote/i)).toBeTruthy()
+    const btn = screen.getByRole('button', { name: 'Call the vote' })
+    expect((btn as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(btn)
+    expect(input.onCommand).toHaveBeenCalledWith({ type: 'advance' })
+
+    const afterCall = structuredClone(day1)
+    afterCall.room.voteCallIds = ['agent-1', 'agent-2', 'bob']
+    rerender(<RoomExperience {...props(afterCall)} />)
+    expect(screen.getByText(/3 of 4 ready to vote/i)).toBeTruthy()
+    const calledBtn = screen.getByRole('button', { name: 'Vote called' })
+    expect((calledBtn as HTMLButtonElement).disabled).toBe(true)
+  })
 })

@@ -379,13 +379,27 @@ function ActionDock({ snapshot, selectedTarget, pending, connected, onCommand, o
   const send = (command: RoomAction) => { void Promise.resolve(onCommand(command)).catch(() => undefined) }
   const preNightDiscussion = room.phase === 'discussion' && room.round === 0
   const hostCanStartNight = preNightDiscussion && self.seatId === room.hostId && Boolean(me?.alive)
-  const soloHostCanCallVote = !preNightDiscussion && self.seatId === room.hostId && Boolean(me?.alive) && room.seats.filter((seat) => seat.isHuman && seat.alive).length <= 1
+  const livingCount = room.seats.filter((seat) => seat.alive).length
+  const voteCallIds = room.voteCallIds ?? []
+  const voteCallQuorum = room.voteCallQuorum ?? Math.floor(livingCount / 2) + 1
+  const canCallVote = !preNightDiscussion && Boolean(me?.alive)
+  const hasCalledVote = voteCallIds.includes(self.seatId)
   if (room.phase === 'discussion') return <section className="action-dock discussion-dock" aria-label="Your discussion controls">
     <div className="dock-topline"><h2>{me?.alive ? (preNightDiscussion ? 'Talk before Night 1' : 'Speak to the table') : 'Spectating'}</h2><AudioControls {...audioProps} micAllowed={self.capabilities.speak && connected && !room.suspended} /></div>
     {self.capabilities.speak
       ? <TextComposer disabled={blocked} placeholder={preNightDiscussion ? 'Say hello before Night 1…' : 'Make your case to the table…'} onSubmit={(text) => onCommand({ type: 'statement', payload: { text } })} />
       : <p className="dock-note">{me?.alive ? 'Your seat can’t speak right now.' : 'Eliminated players can follow the discussion.'}</p>}
-    {(hostCanStartNight || soloHostCanCallVote) && <div className="discussion-dock-footer"><button type="button" className="button button-subtle call-vote-button" disabled={blocked} onClick={() => send({ type: 'advance' })}>{hostCanStartNight ? 'Begin Night 1' : 'Call the vote'}</button></div>}
+    {hostCanStartNight && <div className="discussion-dock-footer"><button type="button" className="button button-subtle call-vote-button" disabled={blocked} onClick={() => send({ type: 'advance' })}>Begin Night 1</button></div>}
+    {canCallVote && <div className="discussion-dock-footer">
+      <p className="dock-note">
+        {voteCallIds.length >= voteCallQuorum
+          ? `${voteCallIds.length} of ${voteCallQuorum} ready — opening the vote…`
+          : `${voteCallIds.length} of ${voteCallQuorum} ready to vote (majority needed)`}
+      </p>
+      <button type="button" className="button button-subtle call-vote-button" disabled={blocked || hasCalledVote} onClick={() => send({ type: 'advance' })}>
+        {hasCalledVote ? 'Vote called' : 'Call the vote'}
+      </button>
+    </div>}
   </section>
 
   let title: string, detail: string, icon: ReactNode, control: ReactNode = null

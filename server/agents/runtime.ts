@@ -5,7 +5,7 @@ import { GameBudget, localCostLedger, type BudgetState, type CostLedger, type Bu
 import { updateSeatMemory, type SeatMemory } from './memory.js'
 import { PublicSignalExtractor } from './extractor.js'
 import { PhaseReflector, type StrategyNote } from './reflector.js'
-import { decisionEnvelope, deterministicDecision, evaluateDiscussionEligibility, isPrivateMafiaSpeech, meaningfulDiscussionEvents, validateDecision, validateSpeechIntent } from './policy.js'
+import { allowModelVoteCall, decisionEnvelope, deterministicDecision, evaluateDiscussionEligibility, isBeliefReadyToVote, isPrivateMafiaSpeech, meaningfulDiscussionEvents, validateDecision, validateSpeechIntent } from './policy.js'
 import { checkRepetition } from './repetition.js'
 import {
   buildDecisionInput,
@@ -34,6 +34,7 @@ const speechModelDecision = z.object({
   targetId: z.string().nullable(),
   statement: z.string().nullable(),
   claimKind: z.enum(['public-evidence', 'authorized-role-claim', 'deliberate-bluff', 'question']).nullable(),
+  readyToVote: z.boolean().optional(),
 })
 
 export interface AgentWorkOptions {
@@ -183,7 +184,14 @@ export class AgentRuntime {
     const avoidRehashingWith = eligibility?.blockedPairIds.map((id) => observation.players.find((p) => p.id === id)?.name ?? id) ?? []
     const silentLiveFallback = (reason: string): AgentDecision => {
       this.options.onMetric?.({ gameId: observation.gameId, seatId: observation.seatId, stage: 'discussion-fallback', elapsedMs: 0, outcome: `silent-pass:${reason}` })
-      return { ...decisionEnvelope(observation), action: { type: 'pass' }, beliefs: memory.beliefs, source: 'deterministic', justification: `Silent yield after transient model failure (${reason}).` }
+      return {
+        ...decisionEnvelope(observation),
+        action: { type: 'pass' },
+        ...(isBeliefReadyToVote(observation, memory, true) ? { readyToVote: true } : {}),
+        beliefs: memory.beliefs,
+        source: 'deterministic',
+        justification: `Silent yield after transient model failure (${reason}).`,
+      }
     }
     let planKey: string | undefined
     if (discussion) {
@@ -249,10 +257,15 @@ export class AgentRuntime {
         if (discussion) {
           let parsed: z.infer<typeof speechModelDecision>
           try { parsed = speechModelDecision.parse(JSON.parse(result)) } catch { return { failReason: 'parse-error' } }
+          const readyToVote = publicDiscussion && (
+            (parsed.readyToVote === true && allowModelVoteCall(observation, memory))
+            || (parsed.action === 'pass' && isBeliefReadyToVote(observation, memory, true))
+          )
           decision = {
             ...decisionEnvelope(observation),
             action: { type: parsed.action, ...(parsed.targetId ? { targetId: parsed.targetId } : {}) },
             ...(parsed.statement ? { speechIntent: { text: parsed.statement, evidenceIds: [], ...(parsed.targetId ? { targetId: parsed.targetId } : {}), ...(parsed.claimKind ? { claimKind: parsed.claimKind } : {}) } } : {}),
+            ...(readyToVote ? { readyToVote: true } : {}),
             beliefs: [],
             source: 'model',
           }

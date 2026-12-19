@@ -103,6 +103,7 @@ test('browser fallback customizes a creature, finishes a match, and starts a rem
     await statement.fill('Let us compare who spoke first.')
     await page.getByRole('button', { name: 'Send statement', exact: true }).click()
     await page.getByRole('button', { name: 'Call the vote', exact: true }).click()
+    await page.clock.fastForward(180_000)
   } else {
     await page.clock.fastForward(180_000)
   }

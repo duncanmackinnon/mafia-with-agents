@@ -49,6 +49,8 @@ export interface MultiplayerMatch {
   ballots: Record<string, string | null>
   revealedVotes: { voterId: string; targetId: string }[]
   acknowledged: string[]
+  /** Living players who have called the vote during the current Day discussion (majority triggers Vote). */
+  voteCalls?: string[]
   privateNotices: Record<string, string>
   revealedIds: string[]
   winner?: Winner
@@ -104,7 +106,7 @@ export function createMultiplayerMatch(config: { id: string; roleSeed: string; s
     phaseId: `${config.id}:1`, phaseStartedAt: config.now, deadline: config.now + PHASE_SECONDS['role-reveal'] * 1000,
     players: config.seats.map(seat => ({ ...seat, role: dealt.get(seat.id)!, alive: true, knowledge: {} })),
     events: [], eventSequence: 0, publicSequence: 0, nightActions: {}, ballots: {}, revealedVotes: [],
-    acknowledged: config.seats.filter(seat => !seat.isHuman).map(seat => seat.id), privateNotices: {}, revealedIds: [],
+    acknowledged: config.seats.filter(seat => !seat.isHuman).map(seat => seat.id), voteCalls: [], privateNotices: {}, revealedIds: [],
   }
   addMatchEvent(game, 'The table is full. Your role is yours alone; read it before the first night.', config.now)
   return game
@@ -157,10 +159,32 @@ export function matchWinner(game: MultiplayerMatch): Winner | undefined {
   const mafia = living.filter(player => player.role === 'mafia').length
   return mafia === 0 ? 'town' : mafia >= living.length - mafia ? 'mafia' : undefined
 }
+export function voteCallQuorum(livingCount: number): number {
+  return Math.floor(livingCount / 2) + 1
+}
+export function submitVoteCall(game: MultiplayerMatch, actorId: string): boolean {
+  const actor = game.players.find(player => player.id === actorId)
+  if (!actor?.alive || game.phase !== 'discussion' || game.round < 1) {
+    throw new GameRuleError('WRONG_PHASE', 'Only living players can call the vote during Day discussion.')
+  }
+  game.voteCalls ??= []
+  if (game.voteCalls.includes(actorId)) return false
+  game.voteCalls.push(actorId)
+  return true
+}
+export function hasVoteCallQuorum(game: MultiplayerMatch): boolean {
+  if (game.phase !== 'discussion' || game.round < 1) return false
+  const living = game.players.filter(player => player.alive)
+  if (!living.length) return false
+  const calls = new Set(game.voteCalls ?? [])
+  const count = living.filter(player => calls.has(player.id)).length
+  return count >= voteCallQuorum(living.length)
+}
 function enterPhase(game: MultiplayerMatch, phase: GamePhase, now: number, text: string) {
   game.phase = phase
   game.phaseId = `${game.id}:${++game.phaseNumber}`
   game.phaseStartedAt = now
+  game.voteCalls = []
   const seconds = duration(phase, game.players.length, game.round)
   game.deadline = seconds === null ? null : now + seconds * 1000
   addMatchEvent(game, text, now)
@@ -243,6 +267,7 @@ export function advanceMatch(game: MultiplayerMatch, now: number) {
 }
 export function canAdvanceEarly(game: MultiplayerMatch) {
   if (game.phase === 'role-reveal') return game.players.every(player => game.acknowledged.includes(player.id))
+  if (game.phase === 'discussion' && game.round >= 1) return hasVoteCallQuorum(game)
   if (game.phase === 'night') return game.players.filter(player => player.alive && player.role !== 'villager').every(player => player.id in game.nightActions)
   if (game.phase === 'vote') return game.players.filter(player => player.alive).every(player => player.id in game.ballots)
   return false
