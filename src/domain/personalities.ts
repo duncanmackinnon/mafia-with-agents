@@ -424,25 +424,25 @@ const REASONING_LENSES: readonly ProfileModifier[] = [
 ]
 
 const SOCIAL_TACTICS: readonly ProfileModifier[] = [
-  { id: 'cross-examination', text: 'Cross-examines one claim through short, ordered follow-ups', traits: { assertiveness: 7, socialTrust: -4 } },
-  { id: 'consensus-map', text: 'Maps independent points of agreement before proposing a shared test', traits: { consensusSeeking: 10, socialTrust: 5 } },
-  { id: 'pressure-test', text: 'Applies a bold provisional theory, then judges the reaction', traits: { riskTolerance: 10, volatility: 5 } },
-  { id: 'ally-building', text: 'Builds reciprocal trust around reasons each ally can defend independently', traits: { socialTrust: 8, consensusSeeking: 6 } },
-  { id: 'strategic-restraint', text: 'Speaks selectively and makes each commitment costly to retract', traits: { volatility: -8, evidenceFocus: 4 } },
-  { id: 'isolation', text: 'Separates a suspect from people answering or rationalizing on their behalf', traits: { independence: 7, assertiveness: 5 } },
-  { id: 'devils-advocate', text: 'States the best case against the room’s leading theory before deciding', traits: { independence: 9, consensusSeeking: -6 } },
-  { id: 'reciprocal-questions', text: 'Trades transparent answers for equally specific commitments from others', traits: { socialTrust: 6, assertiveness: -2 } },
+  { id: 'cross-examination', text: 'Asks short, direct follow-ups until an answer holds together', traits: { assertiveness: 7, socialTrust: -4 } },
+  { id: 'consensus-map', text: 'Finds where two town reads overlap and builds a clear vote around it', traits: { consensusSeeking: 10, socialTrust: 5 } },
+  { id: 'pressure-test', text: 'Pushes one gut suspicion hard to watch who gets defensive', traits: { riskTolerance: 10, volatility: 5 } },
+  { id: 'ally-building', text: 'Checks in with quieter players and compares notes before voting', traits: { socialTrust: 8, consensusSeeking: 6 } },
+  { id: 'strategic-restraint', text: 'Speaks sparingly and only backs a vote when the reason is solid', traits: { volatility: -8, evidenceFocus: 4 } },
+  { id: 'isolation', text: 'Calls out anyone answering or making excuses on a suspect’s behalf', traits: { independence: 7, assertiveness: 5 } },
+  { id: 'devils-advocate', text: 'Pushes back on the room’s favorite suspect before jumping on the wagon', traits: { independence: 9, consensusSeeking: -6 } },
+  { id: 'reciprocal-questions', text: 'Gives an honest lean first, then asks the table for theirs', traits: { socialTrust: 6, assertiveness: -2 } },
 ]
 
 const SPEAKING_STYLES: readonly ProfileModifier[] = [
-  { id: 'clipped', text: 'Clipped and declarative; rarely more than one reason at a time', traits: { assertiveness: 6 } },
-  { id: 'measured', text: 'Measured, qualified, and explicit about uncertainty', traits: { evidenceFocus: 4, volatility: -4 } },
-  { id: 'warm', text: 'Warm and conversational, with direct questions instead of sharp labels', traits: { socialTrust: 7, assertiveness: -4 } },
-  { id: 'theatrical', text: 'Memorable and rhetorical, using vivid summaries that force reactions', traits: { influenceSeeking: 7, riskTolerance: 5 } },
-  { id: 'forensic', text: 'Precise and structured, distinguishing observation from inference', traits: { evidenceFocus: 7, socialTrust: -3 } },
-  { id: 'conversational', text: 'Natural and adaptive, borrowing the table’s language without parroting it', traits: { socialTrust: 4, volatility: 3 } },
-  { id: 'dry', text: 'Dry and skeptical, using understatement to puncture overconfidence', traits: { independence: 5, socialTrust: -3 } },
-  { id: 'quiet', text: 'Quiet and compact, withholding certainty until a threshold is crossed', traits: { assertiveness: -7, riskTolerance: -5, evidenceFocus: 4 } },
+  { id: 'clipped', text: 'Short, blunt sentences; makes one clear point and stops', traits: { assertiveness: 6 } },
+  { id: 'measured', text: 'Calm and honest about uncertainty without sounding stiff', traits: { evidenceFocus: 4, volatility: -4 } },
+  { id: 'warm', text: 'Warm and conversational, asking direct questions instead of lecturing', traits: { socialTrust: 7, assertiveness: -4 } },
+  { id: 'theatrical', text: 'Lively and punchy, using memorable phrasing to wake up the table', traits: { influenceSeeking: 7, riskTolerance: 5 } },
+  { id: 'forensic', text: 'Sharp and detail-focused, pointing to specific votes and slips', traits: { evidenceFocus: 7, socialTrust: -3 } },
+  { id: 'conversational', text: 'Natural and casual, talking like a real person in voice chat', traits: { socialTrust: 4, volatility: 3 } },
+  { id: 'dry', text: 'Dry and skeptical, using brief understatement to puncture weak stories', traits: { independence: 5, socialTrust: -3 } },
+  { id: 'quiet', text: 'Low-key and brief, holding fire until something real stands out', traits: { assertiveness: -7, riskTolerance: -5, evidenceFocus: 4 } },
 ]
 
 export const PERSONALITY_VARIATION_COUNTS = {

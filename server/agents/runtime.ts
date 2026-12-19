@@ -3,8 +3,21 @@ import { randomUUID } from 'node:crypto'
 import type { AgentDecision, AgentObservation, PublicSpeechIntent } from '../../src/shared/rooms.js'
 import { GameBudget, localCostLedger, type BudgetState, type CostLedger, type BudgetPurpose, FREE_TEXT_NOTICE } from './budget.js'
 import { updateSeatMemory, type SeatMemory } from './memory.js'
-import { decisionEnvelope, deterministicDecision, isPrivateMafiaSpeech, meaningfulDiscussionEvents, validateDecision, validateSpeechIntent } from './policy.js'
-import { buildDecisionInput, buildPublicSpeechInput, DECISION_INSTRUCTIONS, DECISION_SCHEMA, SPEECH_INSTRUCTIONS, validatePublicWording } from './prompts.js'
+import { PublicSignalExtractor } from './extractor.js'
+import { PhaseReflector, type StrategyNote } from './reflector.js'
+import { decisionEnvelope, deterministicDecision, evaluateDiscussionEligibility, isPrivateMafiaSpeech, meaningfulDiscussionEvents, validateDecision, validateSpeechIntent } from './policy.js'
+import { checkRepetition } from './repetition.js'
+import {
+  buildDecisionInput,
+  buildPublicSpeechInput,
+  buildSpeechDecisionInput,
+  DECISION_INSTRUCTIONS,
+  DECISION_SCHEMA,
+  SPEECH_DECISION_INSTRUCTIONS,
+  SPEECH_DECISION_SCHEMA,
+  SPEECH_INSTRUCTIONS,
+  validatePublicWording,
+} from './prompts.js'
 import { linkedController, sharedProviderPool, StaleAgentWorkError, WorkPool } from './scheduler.js'
 import { inputTokenUpperBound, ProviderGenerationError, reservationCostMicros, usageCostMicros, type GenerationRequest, type LanguageModelProvider } from '../providers/openai.js'
 
@@ -15,6 +28,13 @@ const modelDecision = z.object({
   beliefs: z.array(z.object({ targetId: z.string(), probability: z.number().min(0).max(1), evidenceIds: z.array(z.string()).max(20) }).strict()).max(12),
   reason: z.string().max(1_500),
 }).strict()
+
+const speechModelDecision = z.object({
+  action: z.enum(['speak', 'pass']),
+  targetId: z.string().nullable(),
+  statement: z.string().nullable(),
+  claimKind: z.enum(['public-evidence', 'authorized-role-claim', 'deliberate-bluff', 'question']).nullable(),
+})
 
 export interface AgentWorkOptions {
   signal?: AbortSignal
@@ -51,6 +71,8 @@ export interface AgentRuntimeOptions {
   persist?: (snapshot: AgentRuntimeSnapshot) => Promise<void>
   now?: () => number
   allowAstra?: boolean
+  enableBackgroundExtractor?: boolean
+  enablePhaseReflections?: boolean
   upcomingVoiceMicros?: number
   onStatus?: (gameId: string, status: { mode: 'enhanced' | 'text'; reason: string }) => void
   onMetric?: (metric: { gameId: string; seatId: string; stage: string; elapsedMs: number; outcome: string }) => void
@@ -70,6 +92,8 @@ export class AgentRuntime {
   private sequence = 0
   private persistTail: Promise<void> = Promise.resolve()
   private readonly discussionPlans = new Map<string, string>()
+  private readonly extractor = new PublicSignalExtractor()
+  private readonly reflector = new PhaseReflector()
 
   constructor(private readonly options: AgentRuntimeOptions = {}) {
     this.now = options.now ?? Date.now
@@ -136,66 +160,144 @@ export class AgentRuntime {
   private async executeDecision(observation: AgentObservation, work: AgentWorkOptions, signal: AbortSignal): Promise<AgentDecision> {
     await this.current(observation, work, signal)
     const key = this.key(observation.gameId, observation.seatId)
-    const memory = updateSeatMemory(observation, this.memories.get(key))
+    const signals = this.extractor.getGameSignals(observation.gameId)
+    const memory = updateSeatMemory(observation, this.memories.get(key), [], signals)
+    const reflectedNote = this.reflector.getNote(observation.gameId, observation.seatId)
+    if (reflectedNote && reflectedNote.round === observation.round) memory.strategyNote = structuredClone(reflectedNote)
     this.memories.set(key, memory)
+    if (this.options.enableBackgroundExtractor && this.options.provider && !this.budgetTextGames.has(observation.gameId) && observation.phase === 'discussion') {
+      void this.extractor.scheduleLatest(observation, this.options.provider, this.costLedger)
+    }
+    if (this.options.enablePhaseReflections && this.options.provider && !this.budgetTextGames.has(observation.gameId)
+      && (observation.phase === 'dawn' || observation.phase === 'verdict' || (observation.phase === 'discussion' && observation.round >= 1 && memory.strategyNote?.source !== 'model'))) {
+      void this.reflectPhase(observation, observation.phase === 'verdict' ? 'verdict' : 'dawn')
+    }
     const baseline = deterministicDecision(observation, memory)
     await this.persist()
     if (!this.options.provider || this.budgetTextGames.has(observation.gameId) || baseline.action.type === 'pass') return baseline
     const discussion = baseline.action.type === 'speak'
+    const mafiaNight = discussion && isPrivateMafiaSpeech(observation)
+    const publicDiscussion = discussion && !mafiaNight
+    const eligibility = publicDiscussion ? evaluateDiscussionEligibility(observation, memory) : undefined
+    const avoidRehashingWith = eligibility?.blockedPairIds.map((id) => observation.players.find((p) => p.id === id)?.name ?? id) ?? []
+    const silentLiveFallback = (reason: string): AgentDecision => {
+      this.options.onMetric?.({ gameId: observation.gameId, seatId: observation.seatId, stage: 'discussion-fallback', elapsedMs: 0, outcome: `silent-pass:${reason}` })
+      return { ...decisionEnvelope(observation), action: { type: 'pass' }, beliefs: memory.beliefs, source: 'deterministic', justification: `Silent yield after transient model failure (${reason}).` }
+    }
+    let planKey: string | undefined
     if (discussion) {
-      const mafiaNight = isPrivateMafiaSpeech(observation)
       const evidence = mafiaNight
         ? observation.ownKnowledge.mafiaMessages.filter((event) => event.phase === 'night' && event.round === observation.round && event.speakerId !== observation.seatId).at(-1)
-        : meaningfulDiscussionEvents(observation).at(-1)
-      const planKey = `${observation.phaseId}:${mafiaNight ? 'mafia:' : ''}${evidence?.id ?? 'opening'}`
-      if (this.discussionPlans.get(key) === planKey) return baseline
-      this.discussionPlans.set(key, planKey)
-      await this.persist()
+        : meaningfulDiscussionEvents(observation, memory).at(-1)
+      planKey = `${observation.phaseId}:${mafiaNight ? 'mafia:' : ''}${evidence?.id ?? 'opening'}`
+      if (this.discussionPlans.get(key) === planKey) {
+        return publicDiscussion ? silentLiveFallback('planKey-already-handled') : baseline
+      }
+      // Do NOT record planKey before the model call completes; aborted/cancelled drafts must not poison retries (EXTRA-1).
     }
     return this.pool.run(async () => {
       await this.current(observation, work, signal)
       const important = !discussion && (observation.players.filter((player) => player.alive).length <= 4
         || memory.contradictions.length >= 2
         || Object.values(observation.ownKnowledge.investigations).includes('mafia'))
-      let request: GenerationRequest = {
-        model: important && this.options.allowAstra !== false ? 'gpt-6-astra' : 'gpt-5.6-terra',
-        effort: important && this.options.allowAstra !== false ? 'high' : 'medium',
-        instructions: DECISION_INSTRUCTIONS,
-        input: buildDecisionInput(observation, memory, baseline, important),
-        maxOutputTokens: important && this.options.allowAstra !== false ? 4_000 : 1_024,
-        schema: DECISION_SCHEMA,
-      }
-      if (request.model === 'gpt-6-astra' && inputTokenUpperBound(request) > 4_000) request = { ...request, model: 'gpt-5.6-terra', effort: 'medium', maxOutputTokens: 1_024 }
-      let purpose: BudgetPurpose = discussion ? 'routine' : request.model === 'gpt-6-astra' ? 'astra' : 'essential'
-      const generate = async () => {
-        const result = await this.generate(observation, request, purpose, signal, work)
-        if (result === 'unfunded-astra') {
-          request = { ...request, model: 'gpt-5.6-terra', effort: 'medium', maxOutputTokens: 1_024 }
-          purpose = 'essential'
-          return this.generate(observation, request, purpose, signal, work)
+      const useAstra = important && this.options.allowAstra !== false
+      const priorSpeech = publicDiscussion
+        ? observation.publicEvents.filter((event) => event.kind === 'speech').map((event) => event.text)
+        : []
+
+      const attemptModel = async (avoidExactPhrase?: string): Promise<{ decision?: AgentDecision; overlapPhrase?: string; failReason?: string }> => {
+        const speechHints = {
+          ...(avoidExactPhrase ? { avoidExactPhrase } : {}),
+          ...(avoidRehashingWith.length ? { avoidRehashingWith } : {}),
         }
-        return result
+        // P2-1 Option A: lean streaming speech schema on Terra `none` for discussion turns;
+        // full DECISION_SCHEMA on Terra `medium` (or Astra `high`) for Vote and Night turns.
+        let request: GenerationRequest = discussion
+          ? {
+              model: 'gpt-5.6-terra',
+              effort: 'none',
+              instructions: SPEECH_DECISION_INSTRUCTIONS,
+              input: buildSpeechDecisionInput(observation, memory, speechHints),
+              maxOutputTokens: 160,
+              schema: SPEECH_DECISION_SCHEMA,
+              stream: true,
+            }
+          : {
+              model: useAstra ? 'gpt-6-astra' : 'gpt-5.6-terra',
+              effort: useAstra ? 'high' : 'medium',
+              instructions: DECISION_INSTRUCTIONS,
+              input: buildDecisionInput(observation, memory, baseline, important, speechHints),
+              maxOutputTokens: useAstra ? 4_000 : 1_024,
+              schema: DECISION_SCHEMA,
+            }
+        if (request.model === 'gpt-6-astra' && inputTokenUpperBound(request) > 4_000) request = { ...request, model: 'gpt-5.6-terra', effort: 'medium', maxOutputTokens: 1_024 }
+        let purpose: BudgetPurpose = discussion ? 'routine' : request.model === 'gpt-6-astra' ? 'astra' : 'essential'
+        const generate = async () => {
+          const result = await this.generate(observation, request, purpose, signal, work)
+          if (result === 'unfunded-astra') {
+            request = { ...request, model: 'gpt-5.6-terra', effort: 'medium', maxOutputTokens: 1_024 }
+            purpose = 'essential'
+            return this.generate(observation, request, purpose, signal, work)
+          }
+          return result
+        }
+        const result = await (this.options.providerPool ?? sharedProviderPool).run(generate, signal, 2)
+        await this.current(observation, work, signal)
+        if (!result || result === 'unfunded-astra') return { failReason: 'provider-empty-or-failed' }
+        let decision: AgentDecision
+        if (discussion) {
+          let parsed: z.infer<typeof speechModelDecision>
+          try { parsed = speechModelDecision.parse(JSON.parse(result)) } catch { return { failReason: 'parse-error' } }
+          decision = {
+            ...decisionEnvelope(observation),
+            action: { type: parsed.action, ...(parsed.targetId ? { targetId: parsed.targetId } : {}) },
+            ...(parsed.statement ? { speechIntent: { text: parsed.statement, evidenceIds: [], ...(parsed.targetId ? { targetId: parsed.targetId } : {}), ...(parsed.claimKind ? { claimKind: parsed.claimKind } : {}) } } : {}),
+            beliefs: [],
+            source: 'model',
+          }
+        } else {
+          let parsed: z.infer<typeof modelDecision>
+          try { parsed = modelDecision.parse(JSON.parse(result)) } catch { return { failReason: 'parse-error' } }
+          decision = {
+            ...decisionEnvelope(observation),
+            action: { type: parsed.action, ...(parsed.targetId ? { targetId: parsed.targetId } : {}) },
+            ...(parsed.statement ? { speechIntent: { text: parsed.statement, evidenceIds: parsed.evidenceIds, ...(parsed.targetId ? { targetId: parsed.targetId } : {}), ...(parsed.claimKind ? { claimKind: parsed.claimKind } : {}) } } : {}),
+            justification: parsed.reason,
+            beliefs: parsed.beliefs.map((belief) => ({ targetId: belief.targetId, mafiaProbability: belief.probability, evidenceIds: belief.evidenceIds })),
+            source: 'model',
+          }
+        }
+        if (!validateDecision(observation, decision)) return { failReason: 'validate-decision' }
+        if (decision.beliefs?.some((belief) => !observation.players.some((player) => player.id === belief.targetId)
+          || belief.evidenceIds.some((id) => !observation.publicEvents.some((event) => event.id === id)))) {
+          return { failReason: 'validate-beliefs' }
+        }
+        if (publicDiscussion && decision.action.type === 'speak' && decision.speechIntent) {
+          const rep = checkRepetition(decision.speechIntent.text, priorSpeech)
+          if (!rep.ok) return { overlapPhrase: rep.matchedPhrase ?? decision.speechIntent.text, failReason: `repetition-${rep.kind}` }
+        }
+        return { decision }
       }
-      const result = await (this.options.providerPool ?? sharedProviderPool).run(generate, signal, 2)
-      await this.current(observation, work, signal)
-      if (!result || result === 'unfunded-astra') return baseline
-      let parsed: z.infer<typeof modelDecision>
-      try { parsed = modelDecision.parse(JSON.parse(result)) } catch { return baseline }
-      const decision: AgentDecision = {
-        ...decisionEnvelope(observation),
-        action: { type: parsed.action, ...(parsed.targetId ? { targetId: parsed.targetId } : {}) },
-        ...(parsed.statement ? { speechIntent: { text: parsed.statement, evidenceIds: parsed.evidenceIds, ...(parsed.targetId ? { targetId: parsed.targetId } : {}), ...(parsed.claimKind ? { claimKind: parsed.claimKind } : {}) } } : {}),
-        justification: parsed.reason,
-        beliefs: parsed.beliefs.map((belief) => ({ targetId: belief.targetId, mafiaProbability: belief.probability, evidenceIds: belief.evidenceIds })),
-        source: 'model',
+
+      let outcome = await attemptModel()
+      // C3-4 Option B: at most 1 fast Terra `none` retry with explicit avoid-phrase feedback if overlap occurred and time remains.
+      if (!outcome.decision && outcome.overlapPhrase && publicDiscussion && (observation.deadline === null || observation.deadline - this.now() >= 2_500)) {
+        this.options.onMetric?.({ gameId: observation.gameId, seatId: observation.seatId, stage: 'repetition-retry', elapsedMs: 0, outcome: outcome.failReason ?? 'overlap' })
+        outcome = await attemptModel(outcome.overlapPhrase)
       }
-      if (!validateDecision(observation, decision)) return baseline
-      if (decision.beliefs?.some((belief) => !observation.players.some((player) => player.id === belief.targetId)
-        || belief.evidenceIds.some((id) => !observation.publicEvents.some((event) => event.id === id)))) return baseline
+
+      if (!outcome.decision) {
+        // C3-5 Option A: silent logged pass on transient live discussion failures; deterministic fallback for Vote/Night/offline.
+        if (publicDiscussion) return silentLiveFallback(outcome.failReason ?? 'unknown')
+        return baseline
+      }
+
+      const decision = outcome.decision
       // Reweight whole feasible worlds, preserving hard certainty and role counts.
-      const updated = updateSeatMemory(observation, memory, decision.beliefs)
+      const updated = updateSeatMemory(observation, memory, decision.beliefs, signals)
       this.memories.set(key, updated)
       decision.beliefs = updated.beliefs
+      if (planKey) this.discussionPlans.set(key, planKey)
       await this.persist()
       return decision
     }, signal, 2)
@@ -251,7 +353,8 @@ export class AgentRuntime {
   async speak(observation: AgentObservation, decision?: AgentDecision, work: AgentWorkOptions = {}): Promise<AgentSpeechResult> {
     await this.current(observation, work)
     const key = this.key(observation.gameId, observation.seatId)
-    const memory = updateSeatMemory(observation, this.memories.get(key))
+    const signals = this.extractor.getGameSignals(observation.gameId)
+    const memory = updateSeatMemory(observation, this.memories.get(key), [], signals)
     this.memories.set(key, memory)
     const approved = decision && validateDecision(observation, decision) ? decision : deterministicDecision(observation, memory)
     const baseline = approved.speechIntent
@@ -287,6 +390,36 @@ export class AgentRuntime {
     }
   }
 
+  /** Trigger table-wide background signal extraction when a new public speech turn lands. */
+  observePublicEvent(observation: AgentObservation) {
+    if (!this.options.provider || this.budgetTextGames.has(observation.gameId)) return undefined
+    return this.extractor.scheduleLatest(observation, this.options.provider, this.costLedger)
+  }
+
+  /** Trigger async Terra `medium` phase-boundary reflection (Dawn/Verdict -> 0ms turn-time latency). */
+  reflectPhase(observation: AgentObservation, boundary: 'dawn' | 'verdict' | 'sheriff-claim' = 'dawn') {
+    if (!this.options.provider || this.budgetTextGames.has(observation.gameId)) return undefined
+    const key = this.key(observation.gameId, observation.seatId)
+    const signals = this.extractor.getGameSignals(observation.gameId)
+    const memory = updateSeatMemory(observation, this.memories.get(key), [], signals)
+    this.memories.set(key, memory)
+    return this.reflector.schedule({
+      observation,
+      memory,
+      boundary,
+      provider: this.options.provider,
+      costLedger: this.costLedger,
+      onComplete: (note: StrategyNote, beliefUpdates) => {
+        const latest = this.memories.get(key)
+        if (!latest || latest.gameId !== observation.gameId) return
+        const refreshed = updateSeatMemory(observation, latest, beliefUpdates, this.extractor.getGameSignals(observation.gameId))
+        refreshed.strategyNote = structuredClone(note)
+        this.memories.set(key, refreshed)
+        void this.persist()
+      },
+    })
+  }
+
   interruptSpeech(gameId: string) { this.speaking.get(gameId)?.abort(new StaleAgentWorkError()) }
 
   cancelGame(gameId: string) {
@@ -299,6 +432,8 @@ export class AgentRuntime {
     for (const [key, memory] of this.memories) if (memory.gameId === gameId) this.memories.delete(key)
     for (const [key, entry] of this.completed) if (entry.decision.gameId === gameId) this.completed.delete(key)
     this.budgetTextGames.delete(gameId)
+    this.extractor.forgetGame(gameId)
+    this.reflector.forgetGame(gameId)
     for (const key of this.discussionPlans.keys()) if (key.startsWith(`${gameId}:`)) this.discussionPlans.delete(key)
   }
 }

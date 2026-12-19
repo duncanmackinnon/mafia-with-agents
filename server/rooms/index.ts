@@ -9,6 +9,7 @@ import {
 } from '../../src/domain/multiplayerEngine.js'
 import { rotatePersonaProfiles } from '../../src/domain/personalities.js'
 import { ALL_PERSONAS } from '../../src/domain/roster.js'
+import type { GamePhase } from '../../src/domain/types.js'
 import type { AgentDecision, AgentObservation, BudgetView, RoomCommand, RoomSnapshot, VoiceChannel } from '../../src/shared/rooms.js'
 import { createBudgetState, FREE_TEXT_NOTICE, GameBudget, type BudgetPurpose } from '../agents/budget.js'
 import { deterministicDecision } from '../agents/policy.js'
@@ -86,7 +87,10 @@ export interface RoomServiceOptions {
   allowedOrigins?: string[]
   publicWsUrl?: string
   voiceAvailable?: boolean
+  voiceBudgetDecoupled?: boolean
   agentPolicy?: (observation: AgentObservation, options: { signal: AbortSignal; isCurrent: () => boolean }) => Promise<AgentDecision>
+  onPhaseChanged?: (event: { code: string; gameId: string; phase: GamePhase; round: number; observations: AgentObservation[] }) => Promise<void> | void
+  onPublicSpeech?: (event: { code: string; gameId: string; observation: AgentObservation }) => Promise<void> | void
   onSpeech?: (speech: RoomSpeech) => Promise<void> | void
   onSpeechCancelled?: (event: { code: string; utteranceId?: string; channel?: VoiceChannel }) => Promise<void> | void
   onMediaPermissions?: (event: { code: string; roomId?: string; gameId: string | null; phaseId: string; publishSeatIds: string[]; mafiaPublishSeatIds?: string[]; stopped: boolean }) => Promise<void> | void
@@ -427,6 +431,10 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     if (wasPublic) broadcast(result.room)
     else if (command.type === 'mafia-chat') broadcastMafia(result.room)
     else broadcast(result.room, result!.value)
+    if (command.type === 'statement' && result.room.game && options.onPublicSpeech) {
+      const bot = result.room.game.players.find((p) => p.alive && !p.isHuman)
+      if (bot) void Promise.resolve(options.onPublicSpeech({ code: result.room.code, gameId: result.room.game.id, observation: projectAgentObservation(result.room, bot.id, now()) })).catch(report)
+    }
     return projectRoom(result.room, result!.value, now(), !!options.voiceAvailable)
   }
   router.post('/:code/commands', route(async (request, response) => {
@@ -531,6 +539,9 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       if (mafiaSpeech) {
         if (result.value) broadcastMafia(result.room)
       } else if (speaking || result.room.game?.phase === 'vote') broadcast(result.room)
+      if (speaking && !mafiaSpeech && result.value && result.room.game && options.onPublicSpeech && !(options.voiceAvailable && result.room.voiceEnabled && result.room.budget.mode === 'enhanced')) {
+        void Promise.resolve(options.onPublicSpeech({ code: result.room.code, gameId: result.room.game.id, observation: projectAgentObservation(result.room, seatId, now()) })).catch(report)
+      }
       if (result.value && options.voiceAvailable && result.room.voiceEnabled && result.room.budget.mode === 'enhanced') {
         try { await options.onSpeech?.(result.value) } catch (error) { report(error); await degradeRoom(room.code, observation.gameId, 'Voice is unavailable — continuing with free text bots.') }
       }
@@ -617,6 +628,14 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     else if (mafiaChanged) broadcastMafia(room)
     if (!room.game || room.suspendedAt || room.game.phase === 'game-over') return
     const actors = room.game.players.filter(player => player.alive && (!player.isHuman || room.members.find(member => member.id === player.id)?.proxy))
+    if (options.onPhaseChanged && before.game?.phaseId !== room.game.phaseId && (room.game.phase === 'dawn' || room.game.phase === 'verdict')) {
+      // P2-2 Option B: at Dawn reflect for all living bots; at Verdict reflect only for Night-active roles (skip Villagers).
+      const reflectActors = room.game.phase === 'verdict' ? actors.filter((actor) => actor.role !== 'villager') : actors
+      const observations = reflectActors.map((actor) => projectAgentObservation(room, actor.id, now()))
+      if (observations.length) {
+        void Promise.resolve(options.onPhaseChanged({ code: room.code, gameId: room.game.id, phase: room.game.phase, round: room.game.round, observations })).catch(report)
+      }
+    }
     if (room.game.phase === 'night' || room.game.phase === 'vote') {
       const presentMembers = room.members.filter(member => isPresent(member, now()))
       const livingHumanMafia = room.game.phase === 'night'
@@ -793,6 +812,10 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       } else {
         if (result.room.floor.status === 'idle' && (event.speaking || event.type === 'human-transcript')) cancelDraft(result.room.code, 'public')
         broadcast(result.room)
+        if ((event.type === 'human-transcript' || event.type === 'playback-ended') && result.room.game && options.onPublicSpeech) {
+          const bot = result.room.game.players.find((p) => p.alive && !p.isHuman)
+          if (bot) void Promise.resolve(options.onPublicSpeech({ code: result.room.code, gameId: result.room.game.id, observation: projectAgentObservation(result.room, bot.id, now()) })).catch(report)
+        }
       }
     }
     return result?.value ?? false
@@ -955,10 +978,14 @@ export function createRoomService(options: RoomServiceOptions = {}) {
   return {
     router, store, start, tick, close, attachWebSockets, authorize, handleVoiceEvent, degradeRoom, costLedger, reserveCost, settleCost,
     reserveVoiceCost: async (code: string, gameId: string, maximumMicros: number, reference: string) => {
+      if (options.voiceBudgetDecoupled) return { reservationId: `decoupled-voice:${randomUUID()}` }
       const reservation = await reserveCost(normalizeCode(code), gameId, 'voice', maximumMicros, reference)
       return reservation ? { reservationId: reservation.id } : null
     },
-    settleVoiceCost: (code: string, gameId: string, id: string, chargedMicros?: number) => settleCost(normalizeCode(code), gameId, id, chargedMicros),
+    settleVoiceCost: (code: string, gameId: string, id: string, chargedMicros?: number) => {
+      if (options.voiceBudgetDecoupled && id.startsWith('decoupled-voice:')) return Promise.resolve()
+      return settleCost(normalizeCode(code), gameId, id, chargedMicros)
+    },
     getBudget: async (code: string) => (await store.read(normalizeCode(code)))?.budget,
     saveAgentRuntime: async (code: string, gameId: string, state: unknown, expectedCoordinatorEpoch?: number) => {
       await store.transaction(code, room => { if (room.game?.id === gameId && (expectedCoordinatorEpoch === undefined || room.coordinatorEpoch === expectedCoordinatorEpoch)) room.agentRuntimeState = structuredClone(state) })

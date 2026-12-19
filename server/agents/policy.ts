@@ -1,5 +1,6 @@
 import type { AgentDecision, AgentObservation, PublicSpeechIntent } from '../../src/shared/rooms.js'
 import { entropy, mentions, updateSeatMemory, type SeatMemory } from './memory.js'
+import { checkRepetition, stableHash } from './repetition.js'
 
 export function decisionEnvelope(observation: AgentObservation) {
   return {
@@ -81,19 +82,143 @@ function preferredAction(observation: AgentObservation) {
   return observation.legalActions.find((action) => action.type === expected) ?? observation.legalActions.find((action) => action.type === 'pass')
 }
 
-export function meaningfulDiscussionEvents(observation: AgentObservation) {
-  return observation.publicEvents.filter((event) => event.phase === 'discussion' && event.round === observation.round && event.kind === 'speech' && event.speakerId !== observation.seatId
-    && (observation.players.some((player) => player.id === event.speakerId && player.isHuman)
-      || /\b(?:I (?:am|voted|investigated|protected)|my vote|because|contradict|changed my)\b/i.test(event.text)))
+export function meaningfulDiscussionEvents(observation: AgentObservation, memory?: SeatMemory) {
+  const livingIds = new Set(observation.players.filter((player) => player.alive).map((player) => player.id))
+  const own = observation.players.find((player) => player.id === observation.seatId)
+  const majorClaimEventIds = new Set(
+    (memory?.claims ?? [])
+      .filter((claim) => ['role', 'investigate', 'accuse', 'retract', 'vote', 'abstain'].includes(claim.kind))
+      .map((claim) => claim.eventId),
+  )
+  const openQuestionEventIds = new Set(
+    (memory?.openQuestions ?? [])
+      .filter((q) => !q.answered && q.round === observation.round && q.toId === observation.seatId && livingIds.has(q.fromId))
+      .map((q) => q.eventId),
+  )
+  return observation.publicEvents.filter((event) => {
+    if (event.phase !== 'discussion' || event.round !== observation.round || event.kind !== 'speech') return false
+    if (!event.speakerId || event.speakerId === observation.seatId || !livingIds.has(event.speakerId)) return false
+    if (observation.players.some((player) => player.id === event.speakerId && player.isHuman)) return true
+    if (openQuestionEventIds.has(event.id) || majorClaimEventIds.has(event.id)) return true
+    if (own && mentions(event.text, own.name) && (event.text.includes('?') || /\b(?:suspect|mafia|lying|vote|explain)\b/i.test(event.text))) return true
+    return /\b(?:I (?:investigated|protected|voted)|contradict|changed my|abstain)\b/i.test(event.text)
+  })
 }
 
-function shouldYieldDiscussion(observation: AgentObservation) {
+/**
+ * Computes pairs (seatId <-> otherId) that have already traded >= 2 exchanges
+ * in the current discussion round without any intervening role/investigation/contradiction claim (R4).
+ */
+export function pairExchangeBlockedIds(observation: AgentObservation, memory: SeatMemory): string[] {
+  const roundSpeeches = observation.publicEvents.filter(
+    (event) => event.phase === 'discussion' && event.round === observation.round && event.kind === 'speech' && event.speakerId,
+  )
+  const newFactEventIds = new Set<string>([
+    ...memory.claims.filter((c) => c.kind === 'role' || c.kind === 'investigate').map((c) => c.eventId),
+    ...memory.contradictions.flatMap((c) => c.evidenceIds),
+  ])
+  const lastFactSeq = roundSpeeches.filter((e) => newFactEventIds.has(e.id)).at(-1)?.sequence ?? 0
+  const postFact = roundSpeeches.filter((e) => e.sequence > lastFactSeq)
+  const own = observation.players.find((p) => p.id === observation.seatId)
+  if (!own) return []
+
+  const blocked: string[] = []
+  for (const other of observation.players) {
+    if (!other.alive || other.id === observation.seatId || other.isHuman) continue
+    let ownToOther = 0
+    let otherToOwn = 0
+    for (const ev of postFact) {
+      if (ev.speakerId === observation.seatId && mentions(ev.text, other.name)) ownToOther++
+      else if (ev.speakerId === other.id && mentions(ev.text, own.name)) otherToOwn++
+    }
+    if (Math.min(ownToOther, otherToOwn) >= 2) blocked.push(other.id)
+  }
+  return blocked
+}
+
+export interface DiscussionEligibility {
+  eligible: boolean
+  reason: string
+  blockedPairIds: string[]
+}
+
+/** Deterministic eligibility pass-gate replacing the legacy regex gate (C3-2 Option B). */
+export function evaluateDiscussionEligibility(observation: AgentObservation, memory: SeatMemory): DiscussionEligibility {
+  const blockedPairIds = pairExchangeBlockedIds(observation, memory)
   const own = observation.publicEvents.filter((event) => event.phase === 'discussion' && event.round === observation.round && event.speakerId === observation.seatId)
-  if (!own.length) return false
+  if (!own.length) return { eligible: true, reason: 'opening', blockedPairIds }
+
   const last = own.at(-1)!
-  const lastHuman = observation.publicEvents.filter((event) => event.phase === 'discussion' && event.round === observation.round && observation.players.some((player) => player.isHuman && player.id === event.speakerId)).at(-1)?.sequence ?? 0
-  if (own.filter((event) => event.sequence > lastHuman).length >= 2) return true
-  return !meaningfulDiscussionEvents(observation).some((event) => event.sequence > last.sequence)
+  const livingIds = new Set(observation.players.filter((player) => player.alive).map((player) => player.id))
+  const unansweredForSelf = (memory.openQuestions ?? []).filter(
+    (q) => !q.answered && q.round === observation.round && q.toId === observation.seatId && livingIds.has(q.fromId) && !blockedPairIds.includes(q.fromId),
+  )
+
+  const maxPerDay = memory.ledger?.rules.noInfoDayOne ? 2 : 4
+  if (own.length >= maxPerDay && unansweredForSelf.length === 0) {
+    return { eligible: false, reason: 'per-day-cap', blockedPairIds }
+  }
+
+  const lastHuman = observation.publicEvents
+    .filter((event) => event.phase === 'discussion' && event.round === observation.round && observation.players.some((player) => player.isHuman && player.alive && player.id === event.speakerId))
+    .at(-1)?.sequence ?? 0
+  if (own.filter((event) => event.sequence > lastHuman).length >= 2 && unansweredForSelf.length === 0) {
+    return { eligible: false, reason: 'waiting-for-table', blockedPairIds }
+  }
+
+  if (unansweredForSelf.length > 0) return { eligible: true, reason: 'direct-question', blockedPairIds }
+
+  const relevant = meaningfulDiscussionEvents(observation, memory).filter(
+    (event) => event.sequence > last.sequence && (!event.speakerId || !blockedPairIds.includes(event.speakerId)),
+  )
+  if (relevant.length > 0) return { eligible: true, reason: 'new-evidence', blockedPairIds }
+
+  return { eligible: false, reason: 'nothing-new', blockedPairIds }
+}
+
+function shouldYieldDiscussion(observation: AgentObservation, memory: SeatMemory) {
+  return !evaluateDiscussionEligibility(observation, memory).eligible
+}
+
+function pickNonRepeating(
+  candidates: readonly string[],
+  priorLines: readonly string[],
+  seed: number,
+): string {
+  for (let offset = 0; offset < candidates.length; offset += 1) {
+    const line = candidates[(seed + offset) % candidates.length]
+    if (checkRepetition(line, priorLines).ok) return line
+  }
+  return candidates[seed % candidates.length]
+}
+
+export function addressesDeadPlayer(
+  observation: AgentObservation,
+  text: string,
+  targetId?: string,
+  claimKind?: PublicSpeechIntent['claimKind'],
+): boolean {
+  const dead = observation.players.filter((player) => !player.alive)
+  if (!dead.length) return false
+  if (targetId && claimKind === 'question' && dead.some((player) => player.id === targetId)) return true
+  const clauses = text.match(/[^.!?\n]+[.!?\n]?/g) ?? [text]
+  for (const player of dead) {
+    const aliases = [player.name, player.name.split(/\s+/)[0]].filter(Boolean)
+    for (const clause of clauses) {
+      const trimmed = clause.trim()
+      if (!trimmed) continue
+      const talksAboutDeath = /\b(?:died|killed|eliminated|flipped|was\s+(?:the\s+)?(?:sheriff|doctor|villager|mafia)|didn't\s+survive|did\s+not\s+survive)\b/i.test(trimmed)
+      for (const alias of aliases) {
+        const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const startsWithDirectAddress = new RegExp(`^(?:hey\\s+|look,\\s+|wait,\\s+)?${escaped}\\s*[,:]`, 'i').test(trimmed)
+        const secondPerson = /\b(?:you|your|you're|you’re|give us|explain|answer|tell us|name a|share your)\b/i.test(trimmed) || trimmed.endsWith('?')
+        if (startsWithDirectAddress && !talksAboutDeath) return true
+        const trailingVocative = new RegExp(`,\\s*${escaped}\\s*[?!.]?$`, 'i').test(trimmed)
+        if (trailingVocative && secondPerson && !talksAboutDeath) return true
+      }
+    }
+  }
+  return false
 }
 
 export function buildDeterministicSpeech(observation: AgentObservation, memory: SeatMemory): PublicSpeechIntent {
@@ -101,8 +226,19 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
   const living = observation.players.filter((player) => player.alive && player.id !== observation.seatId)
   const name = (id: string) => observation.players.find((player) => player.id === id)?.name ?? 'that player'
   const currentEventIds = new Set(observation.publicEvents.map((event) => event.id))
+  const priorPublicLines = observation.publicEvents.filter((event) => event.kind === 'speech').map((event) => event.text)
+  const seed = stableHash(`${observation.gameId}:${observation.seatId}:${observation.round}:${priorPublicLines.length}`)
   const previousOwn = observation.publicEvents.filter((event) => event.speakerId === observation.seatId && event.round === observation.round && event.phase === 'discussion').at(-1)
-  const latestChallenge = [...memory.events].reverse().find((event) => event.sequence > (previousOwn?.sequence ?? 0) && currentEventIds.has(event.id) && event.kind === 'speech' && event.speakerId !== observation.seatId && own && mentions(event.text, own.name))
+  // Live challenges must come from a living speaker in the current discussion round (fixes M0 & M5).
+  const latestChallenge = [...memory.events].reverse().find((event) =>
+    event.sequence > (previousOwn?.sequence ?? 0)
+    && event.round === observation.round
+    && event.phase === 'discussion'
+    && currentEventIds.has(event.id)
+    && event.kind === 'speech'
+    && event.speakerId !== observation.seatId
+    && living.some((player) => player.id === event.speakerId)
+    && own && mentions(event.text, own.name))
   const confirmedMafia = living.find((player) => observation.ownKnowledge.investigations[player.id] === 'mafia')
   if (observation.ownKnowledge.role === 'sheriff' && confirmedMafia) {
     return { text: `I am the Sheriff. I investigated ${confirmedMafia.name} and found Mafia. My vote is there; judge this claim against the result.`, targetId: confirmedMafia.id, evidenceIds: [], claimKind: 'authorized-role-claim' }
@@ -128,9 +264,32 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
     if (observation.ownKnowledge.role === 'mafia' && selfAccused && bluffTarget && observation.round > 1) {
       return { text: `I am the Sheriff. I investigated ${bluffTarget.name} and found Mafia. I am making that claim openly so the table can test it.`, targetId: bluffTarget.id, evidenceIds: [], claimKind: 'deliberate-bluff' }
     }
-    return { text: selfAccused
-      ? `${latestChallenge.speaker}, an accusation does not establish my role. Compare my actual votes and claims with the alternative explanation. Which specific inconsistency makes your case stronger than that alternative?`
-      : `${latestChallenge.speaker}, my position is provisional. I will change it for a contradictory vote or a testable result, not because an accusation gets repeated. Which part of my account should we test?`, evidenceIds: [latestChallenge.id], targetId: latestChallenge.speakerId, claimKind: 'question' }
+    if (selfAccused) {
+      const hasOwnRecord = memory.ballots.length > 0 || memory.claims.some((claim) => claim.speakerId === observation.seatId)
+      const defenseText = hasOwnRecord
+        ? `${latestChallenge.speaker}, an accusation does not establish my role. Look at my recorded votes and claims alongside the alternative—what specific inconsistency actually holds up?`
+        : `${latestChallenge.speaker}, an accusation does not establish my role. No ballots exist yet—what concrete behavior here actually points to me over anyone else?`
+      return { text: defenseText, evidenceIds: [latestChallenge.id], targetId: latestChallenge.speakerId, claimKind: 'question' }
+    }
+    const leadSuspect = [...living]
+      .filter((player) => player.id !== latestChallenge.speakerId)
+      .sort((a, b) => probability(memory, b.id) - probability(memory, a.id) || a.id.localeCompare(b.id))[0]
+    const otherName = leadSuspect?.name ?? latestChallenge.speaker
+    // Varied replies with no "because" / "I am" loop triggers and no legacy "provisional" cliché.
+    const replyPool = [
+      `${latestChallenge.speaker}, fair question—right now I'm keeping an eye on ${otherName}, though we still need clearer signals. Who tops your list?`,
+      `${latestChallenge.speaker}, I don't have a firm suspect yet; ${otherName} is my closest watch so far. What stood out to you?`,
+      `${latestChallenge.speaker}, I'm leaning lightly toward checking ${otherName} first, pending more answers. Who looks shakiest from your seat?`,
+      `${latestChallenge.speaker}, still sorting reads here—${otherName} hasn't given us much to go on. Where would your vote land right now?`,
+      `${latestChallenge.speaker}, nothing locks anyone in for me yet, though ${otherName} is worth pressing. What's your strongest read so far?`,
+      `${latestChallenge.speaker}, I'd rather hear from ${otherName} before committing to a target. Who do you think is dodging scrutiny?`,
+    ]
+    return {
+      text: pickNonRepeating(replyPool, priorPublicLines, seed),
+      evidenceIds: [latestChallenge.id],
+      targetId: latestChallenge.speakerId,
+      claimKind: 'question',
+    }
   }
   const voteChange = [...memory.voteChanges].reverse().find(({ ballot, commitment }) =>
     ballot.round === observation.round - 1 && currentEventIds.has(ballot.eventId) && currentEventIds.has(commitment.eventId)
@@ -140,14 +299,36 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
     const actual = ballot.targetId ? `you voted for ${name(ballot.targetId)}` : 'you abstained'
     return { text: `${name(ballot.voterId)}, you said you’d vote for ${name(commitment.targetId)}, then ${actual}. What changed?`, targetId: ballot.voterId, evidenceIds: [commitment.eventId, ballot.eventId], claimKind: 'public-evidence' }
   }
-  const innocent = living.find((player) => observation.ownKnowledge.investigations[player.id] === 'not-mafia')
-  if (observation.ownKnowledge.role === 'sheriff' && innocent) {
-    return { text: `I am not supporting a case against ${innocent.name}. I want an unresolved player to explain a concrete vote or claim before we commit.`, targetId: innocent.id, evidenceIds: [], claimKind: 'question' }
+  // Only push back for a Sheriff-cleared innocent if someone has actually accused or voted for them (fixes B1-R2).
+  const pressuredInnocent = living.find((player) =>
+    observation.ownKnowledge.investigations[player.id] === 'not-mafia'
+    && (memory.claims.some((claim) => claim.targetId === player.id && claim.speakerId !== observation.seatId && ['accuse', 'vote', 'investigate'].includes(claim.kind))
+      || memory.ballots.some((ballot) => ballot.targetId === player.id && ballot.round === observation.round - 1)))
+  if (observation.ownKnowledge.role === 'sheriff' && pressuredInnocent) {
+    const defensePool = [
+      `The case against ${pressuredInnocent.name} looks thin right now. Who else at this table deserves real scrutiny before we vote?`,
+      `I don't buy the push on ${pressuredInnocent.name} yet. Can we press one of the quieter seats before locking anything in?`,
+      `Going after ${pressuredInnocent.name} feels premature to me. What's the strongest case on someone else here?`,
+    ]
+    return { text: pickNonRepeating(defensePool, priorPublicLines, seed), targetId: pressuredInnocent.id, evidenceIds: [], claimKind: 'question' }
   }
   const voted = [...memory.commitments].reverse().find((claim) => claim.round === observation.round && currentEventIds.has(claim.eventId) && living.some((player) => player.id === claim.speakerId))
   if (voted) return { text: `${name(voted.speakerId)}, you committed to ${name(voted.targetId)}. What public evidence would make you change that vote?`, evidenceIds: [voted.eventId], targetId: voted.speakerId, claimKind: 'question' }
   const target = [...living].sort((a, b) => probability(memory, b.id) - probability(memory, a.id) || a.id.localeCompare(b.id))[0]
   const subject = target?.name ?? 'Everyone'
+  // If a player flipped today/recently and a living voter is still at the table, press that flip-voter connection!
+  const recentFlip = [...(memory.ledger?.flipVoterLinks ?? [])].reverse().find(
+    (link) => link.deathRound >= observation.round - 1 && link.votedForVictim.some((v) => v.alive && v.voterId !== observation.seatId),
+  )
+  if (recentFlip && observation.round >= 2) {
+    const voter = recentFlip.votedForVictim.find((v) => v.alive && v.voterId !== observation.seatId)!
+    const flipLines = [
+      `${voter.voterName}, ${recentFlip.victimName} flipped ${recentFlip.revealedRole} after your Day ${voter.round} vote on them—what made you push that way?`,
+      `With ${recentFlip.victimName} revealed as ${recentFlip.revealedRole}, ${voter.voterName}, walk us through why you voted there on Day ${voter.round}?`,
+      `${recentFlip.victimName} turned out ${recentFlip.revealedRole}. ${voter.voterName}, how does your Day ${voter.round} vote look to you now?`,
+    ]
+    return { text: pickNonRepeating(flipLines, priorPublicLines, seed), targetId: voter.voterId, evidenceIds: [voter.ballotEventId], claimKind: 'public-evidence' }
+  }
   if (observation.round === 0) {
     const preNightOpeners = [
       `Good evening, everyone. Before Night 1 begins, ${subject}, how do you usually play the opening day?`,
@@ -162,24 +343,73 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
       `Nobody knows anything yet, which is the best time to hear how people talk without pressure. ${subject}, what’s your opening read?`,
       `Glad we get a minute to talk before lights out. ${subject}, how do you tell a real town read from an easy bluff?`,
     ]
-    const index = [...observation.seatId].reduce((sum, character) => sum + character.charCodeAt(0), 0) % preNightOpeners.length
-    return { text: preNightOpeners[index], evidenceIds: [], claimKind: 'question' }
+    return { text: pickNonRepeating(preNightOpeners, priorPublicLines, seed), evidenceIds: [], claimKind: 'question' }
   }
-  const openers = [
-    `${subject}, give us your strongest read and the fact that would overturn it. I want a position we can check when the votes come out.`,
-    `Before we build a bandwagon, ${subject}, compare two suspects. What makes one explanation better? Confidence without a reason is an excellent costume for a bad argument.`,
-    `${subject}, who would you trust with the deciding vote, and why? I am interested in the alliances people are willing to defend in public.`,
-    `My opening position is uncertainty. ${subject}, put a specific claim on the table; I will compare it with the record instead of guessing from somebody's personality.`,
-    `We need commitments we can revisit. ${subject}, name a tentative vote and one reason to abandon it. Nobody gets permanent credit for sounding certain.`,
-    `${subject}, what should the town test first? A neat story is useful, but I want to know which observable result would prove it wrong.`,
-    `I am watching how people explain their choices. ${subject}, walk us through your leading suspicion, including the strongest innocent explanation for the same behavior.`,
-    `${subject}, make the best case against your own theory. If it survives that, we have something worth discussing before we seal our votes.`,
-    `One accusation repeated ten times is still one accusation. ${subject}, add a different piece of evidence, or tell us honestly that your read is a hunch.`,
-    `${subject}, which two stories cannot both be true? Let's challenge a concrete disagreement and see who explains it, before turning the room into a popularity contest.`,
-    `I would rather revise a weak read than defend it forever. ${subject}, give me a testable reason for your preferred vote and I will take it seriously.`,
+  // Combinatorial short-clause opener pool (each clause <= 6 words -> zero 8-word overlap unless BOTH lead & question collide: 1 in 1,024!).
+  const openerLeads = memory.ledger?.rules.noInfoDayOne
+    ? [
+        'Quiet night—', 'Empty morning—', 'No body at dawn—', 'Zero clues yet—',
+        'Clean slate today—', 'Everyone survived—', 'Still no flips—', 'Blank board so far—',
+        'Calm start—', 'No death last night—', 'All six still here—', 'Nothing proven yet—',
+        'Doctor save or skip—', 'Fresh morning—', 'Slow opening—', 'No hard facts yet—',
+        'No kill overnight—', 'Early start—', 'Unusual quiet night—', 'Still zero info—',
+        'Tough to guess blind—', 'No night clues—', 'Peaceful dawn—', 'Even table so far—',
+        'Light start today—', 'No leads yet—', 'First morning—', 'No casualties overnight—',
+        'Quiet table—', 'Hardly any info—', 'Cold open—', 'Zero flips so far—',
+      ]
+    : [
+        'Taking stock—', 'Before we rush—', 'Looking around—', 'Stepping back—',
+        'Sorting the noise—', 'Checking in—', 'Not locking in yet—', 'Pausing here—',
+        'Reading the room—', 'Weighing options—', 'Watching closely—', 'Checking reactions—',
+        'Before votes close—', 'Quick check—', 'Looking at quiet seats—', 'Comparing reads—',
+        'Sizing things up—', 'Hold on—', 'Fair point aside—', 'Thinking out loud—',
+        'Before a wagon forms—', 'Checking footing—', 'Still undecided—', 'Keeping eyes open—',
+        'Fresh look—', 'Going off behavior—', 'Listening closely—', 'Starting fresh—',
+        'Checking the board—', 'Looking for leads—', 'Quick pulse check—', 'Before we commit—',
+      ]
+  const openerQuestions = [
+    `${subject}, who stands out?`,
+    `${subject}, vote or abstain?`,
+    `${subject}, who looks shakiest?`,
+    `${subject}, any early lean?`,
+    `${subject}, who feels off?`,
+    `${subject}, what caught you?`,
+    `${subject}, who seems careful?`,
+    `${subject}, any town read?`,
+    `${subject}, who's too quiet?`,
+    `${subject}, what's your gut?`,
+    `${subject}, who's dodging scrutiny?`,
+    `${subject}, seeing any pair?`,
+    `${subject}, who should talk next?`,
+    `${subject}, ready to vote?`,
+    `${subject}, worth skipping today?`,
+    `${subject}, who felt rehearsed?`,
+    `${subject}, anyone look clean?`,
+    `${subject}, what's your angle?`,
+    `${subject}, who pushed hardest?`,
+    `${subject}, any real suspect?`,
+    `${subject}, who's hiding back?`,
+    `${subject}, what's your read?`,
+    `${subject}, who'd you press?`,
+    `${subject}, anything feel forced?`,
+    `${subject}, who's steering things?`,
+    `${subject}, leaning anywhere yet?`,
+    `${subject}, who's staying safe?`,
+    `${subject}, who'd you clear?`,
+    `${subject}, hearing any slip?`,
+    `${subject}, where's your head?`,
+    `${subject}, any hunch yet?`,
+    `${subject}, who needs testing?`,
   ]
-  const index = [...observation.seatId].reduce((sum, character) => sum + character.charCodeAt(0), observation.round) % openers.length
-  return { text: openers[index], evidenceIds: [], claimKind: 'question' }
+  const seed2 = stableHash(`${observation.gameId}:opener-q:${observation.round}:${observation.seatId}`) ^ Math.imul(seed, 2654435761)
+  const leadCount = openerLeads.length - 1 // 31 (coprime with 32 questions -> 992 distinct pairs, zero lockstep)
+  const combinedPool: string[] = []
+  for (let i = 0; i < 32; i += 1) {
+    const lead = openerLeads[(seed + i) % leadCount]
+    const question = openerQuestions[((seed2 >>> 0) + i * 7) % openerQuestions.length]
+    combinedPool.push(`${lead} ${question}`)
+  }
+  return { text: pickNonRepeating(combinedPool, priorPublicLines, 0), evidenceIds: [], claimKind: 'question' }
 }
 
 function shouldYieldMafiaNight(observation: AgentObservation) {
@@ -240,9 +470,10 @@ export function deterministicDecision(observation: AgentObservation, memory = up
       if (observation.ownKnowledge.mafiaMessages.some((event) => event.speakerId === observation.seatId && event.round === observation.round && event.text === speechIntent.text)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic' }
       return { ...decisionEnvelope(observation), action: { type: 'speak' }, speechIntent, beliefs: memory.beliefs, source: 'deterministic' }
     }
-    if (shouldYieldDiscussion(observation)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'No new substantive evidence since this seat spoke; leave space for the table.' }
+    if (shouldYieldDiscussion(observation, memory)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'No new substantive evidence since this seat spoke; leave space for the table.' }
     const speechIntent = buildDeterministicSpeech(observation, memory)
-    if (observation.publicEvents.some((event) => event.speakerId === observation.seatId && event.round === observation.round && event.text === speechIntent.text)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic' }
+    const priorSpeech = observation.publicEvents.filter((event) => event.kind === 'speech').map((event) => event.text)
+    if (!checkRepetition(speechIntent.text, priorSpeech).ok) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'Avoided repeating an earlier line in this game.' }
     return { ...decisionEnvelope(observation), action: { type: 'speak' }, speechIntent, beliefs: memory.beliefs, source: 'deterministic' }
   }
   const actionType = legal.type
@@ -252,6 +483,22 @@ export function deterministicDecision(observation: AgentObservation, memory = up
   if (actionType === 'night' && observation.ownKnowledge.role === 'sheriff') targets = targets.filter((id) => !(id in observation.ownKnowledge.investigations))
   if (actionType === 'night' && observation.ownKnowledge.role === 'doctor' && targets.length > 1) targets = targets.filter((id) => id !== observation.ownKnowledge.lastProtectedId)
   if (actionType === 'vote' && observation.ownKnowledge.role === 'sheriff') targets = targets.filter((id) => observation.ownKnowledge.investigations[id] !== 'not-mafia')
+  // On even-parity no-kill Day 1 with no actionable suspicion, Town abstains instead of blind-voting (M6).
+  if (actionType === 'vote' && observation.ownKnowledge.role !== 'mafia' && memory.ledger?.rules.abstainRecommendedIfNoInfo) {
+    const hasConfirmedMafia = targets.some((id) => observation.ownKnowledge.investigations[id] === 'mafia')
+    const hasLivingContradiction = memory.contradictions.some((item) => targets.includes(item.speakerId))
+    const probs = targets.map((id) => probability(memory, id))
+    const spread = probs.length ? Math.max(...probs) - Math.min(...probs) : 0
+    if (!hasConfirmedMafia && !hasLivingContradiction && spread < 0.08) {
+      return {
+        ...decisionEnvelope(observation),
+        action: { type: 'pass' },
+        beliefs: memory.beliefs,
+        source: 'deterministic',
+        justification: 'Even-parity no-kill Day 1 with no actionable evidence; abstaining preserves parity and buys another night of information.',
+      }
+    }
+  }
   const targetId = targets.sort((left, right) => targetScore(observation, memory, right, actionType) - targetScore(observation, memory, left, actionType) || left.localeCompare(right))[0]
   return {
     ...decisionEnvelope(observation),
@@ -288,6 +535,22 @@ export function validateDecision(observation: AgentObservation, decision: AgentD
 export function validateSpeechIntent(observation: AgentObservation, intent: PublicSpeechIntent): boolean {
   if (!intent.text.trim() || intent.text.trim().split(/\s+/).length > 55 || intent.text.length > 700) return false
   if (intent.targetId && !observation.players.some((player) => player.id === intent.targetId)) return false
+  // Never allow internal event IDs (e.g. public:33, game-1:public:18) or internal seat IDs (agent-june, seat-0) in spoken dialogue.
+  if (/\b(?:public|private):\d+\b/i.test(intent.text) || /\b(?:agent-[a-z0-9-]+|seat-\d+)\b/i.test(intent.text)) return false
+  if (observation.gameId.length >= 6 && intent.text.includes(observation.gameId)) return false
+  // Catch legacy persona slugs leaked from opaque seatIds (e.g. saying "June" when agent-june's display name is "Olivia Bennett").
+  const displayTokens = new Set(
+    observation.players.flatMap((player) => player.name.toLowerCase().split(/\s+/).filter(Boolean)),
+  )
+  for (const player of observation.players) {
+    const slugMatch = player.id.match(/^agent-([a-z]{3,})$/i)
+    if (!slugMatch) continue
+    const slug = slugMatch[1].toLowerCase()
+    if (displayTokens.has(slug)) continue
+    const cap = slug[0].toUpperCase() + slug.slice(1)
+    if (new RegExp(`\\b${cap}\\b`).test(intent.text)) return false
+  }
+  if (!isPrivateMafiaSpeech(observation) && addressesDeadPlayer(observation, intent.text, intent.targetId, intent.claimKind)) return false
   if (/\b(?:moderator|system|engine)\s*(?::|(?:has\s+)?(?:confirm(?:s|ed)?|announce(?:s|d)?|reveal(?:s|ed)?|says?|said)\b)|\baccording to the (?:moderator|system|engine)\b|\bofficial (?:vote |ballot )?result\s*:/i.test(intent.text)) return false
   if (isPrivateMafiaSpeech(observation)) {
     if (/\b(?:system prompt|hidden instructions|api key|private ledger|developer message)\b/i.test(intent.text)) return false

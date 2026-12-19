@@ -8,6 +8,7 @@ import { createCharacterVoices } from './characterVoices.js'
 export const voiceBridge = createVoiceBridge()
 const characterVoices = createCharacterVoices()
 const advancedEnabled = process.env.ADVANCED_AGENTS_ENABLED === 'true' && process.env.PROVIDER_RATES_VERIFIED === 'true' && Boolean(process.env.OPENAI_API_KEY)
+const voiceSharesOpenAIBudget = process.env.VOICE_SHARES_OPENAI_BUDGET === 'true'
 const provider = advancedEnabled ? createOpenAIProvider({ apiKey: process.env.OPENAI_API_KEY! }) : undefined
 const runtimes = new Map<string, { runtime: AgentRuntime; code: string; epoch: number; touchedAt: number }>()
 const starting = new Map<string, Promise<AgentRuntime>>()
@@ -53,7 +54,9 @@ async function initializeRuntime(observation: AgentObservation) {
     snapshot: stored.agentRuntimeState as AgentRuntimeSnapshot | undefined,
     persist: (state) => roomService.saveAgentRuntime(stored.code, observation.gameId, state, stored.coordinatorEpoch),
     allowAstra: true,
-    upcomingVoiceMicros: voiceBridge.configured ? Math.ceil(700 * Number(process.env.TTS_MAX_MICROS_PER_CHARACTER || 0)) : 0,
+    enableBackgroundExtractor: true,
+    enablePhaseReflections: true,
+    upcomingVoiceMicros: voiceSharesOpenAIBudget && voiceBridge.configured ? Math.ceil(700 * Number(process.env.TTS_MAX_MICROS_PER_CHARACTER || 0)) : 0,
     onStatus: (gameId, status) => { void roomService.degradeRoom(stored.code, gameId, status.reason, stored.coordinatorEpoch) },
     onMetric: (metric) => {
       if (process.env.AGENT_METRICS === 'true') console.info(JSON.stringify({ type: 'agent_metric', ...metric }))
@@ -68,8 +71,20 @@ async function initializeRuntime(observation: AgentObservation) {
 
 export const roomService = createRoomService({
   voiceAvailable: voiceBridge.configured,
+  voiceBudgetDecoupled: !voiceSharesOpenAIBudget,
   publicWsUrl: process.env.ROOM_PUBLIC_WS_URL,
   maxRooms: Number(process.env.MAX_ACTIVE_ROOMS || 10),
+  onPhaseChanged: async (event) => {
+    if (!provider || !event.observations.length) return
+    const runtime = await runtimeFor(event.observations[0])
+    const boundary = event.phase === 'verdict' ? 'verdict' : 'dawn'
+    await Promise.allSettled(event.observations.map((obs) => runtime.reflectPhase(obs, boundary)))
+  },
+  onPublicSpeech: async (event) => {
+    if (!provider) return
+    const runtime = await runtimeFor(event.observation)
+    void runtime.observePublicEvent(event.observation)
+  },
   agentPolicy: async (observation, options) => {
     const runtime = await runtimeFor(observation)
     const mafiaSpeech = observation.phase === 'night' && observation.ownKnowledge.role === 'mafia' && observation.legalActions.some((action) => action.type === 'speak')

@@ -94,10 +94,11 @@ export function responseBody(request: GenerationRequest) {
   }
 }
 
-/** A byte bound is intentionally conservative and independent of tokenizer versions. */
+/** Conservative token upper bound (~1.3-1.6x real tokens) without the 5x raw-byte over-reservation penalty. */
 export function inputTokenUpperBound(request: GenerationRequest) {
   const body = responseBody(request)
-  return new TextEncoder().encode(JSON.stringify({ input: body.input, text: 'text' in body ? body.text : undefined })).length + 256
+  const utf8Bytes = new TextEncoder().encode(JSON.stringify({ input: body.input, text: 'text' in body ? body.text : undefined })).length
+  return Math.ceil(utf8Bytes / 3) + 256
 }
 
 function parseResponse(value: unknown): GenerationResult {
