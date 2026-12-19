@@ -1,6 +1,6 @@
 import { legalMatchTargets, type MatchEvent } from '../../src/domain/multiplayerEngine.js'
 import { ALL_PERSONAS, assignSeededAgentNames, seedFromText } from '../../src/domain/roster.js'
-import type { AgentObservation, PublicEvent, PublicSeat, RoomSnapshot } from '../../src/shared/rooms.js'
+import type { AgentObservation, PublicEvent, PublicSeat, RoomSnapshot, VoiceChannel } from '../../src/shared/rooms.js'
 import type { RoomMember, StoredRoom } from './model.js'
 
 export function isPresent(member: RoomMember, now: number) { return !member.leftAt && !member.disconnectedAt && now - member.lastSeenAt < 25_000 }
@@ -78,6 +78,11 @@ export function projectRoom(room: StoredRoom, viewerId: string, now: number, voi
       legalTargetIds: canVote ? legalMatchTargets(game!, viewerId, 'vote') : canNight ? legalMatchTargets(game!, viewerId, 'night') : [],
       submitted: phase === 'vote' ? viewerId in game!.ballots : phase === 'night' ? viewerId in game!.nightActions : false,
       roleAcknowledged: !!game?.acknowledged.includes(viewerId), mafiaMessages: mafiaMessages.slice(-60).map(eventView),
+      ...(isMafia && player?.alive && phase === 'night' && !room.suspendedAt ? {
+        mafiaFloor: room.mafiaFloor ? { ...room.mafiaFloor } : { status: 'idle' as const },
+        mafiaSpeakingIds: [...(room.mafiaHumanSpeakingIds ?? [])],
+        mafiaCaptions: Object.entries(room.mafiaHumanCaptions ?? {}).map(([seatId, text]) => ({ seatId, text })),
+      } : {}),
       capabilities: {
         ready: phase === 'lobby' && !member.leftAt,
         start: phase === 'lobby' && isHost && members.length > 0 && members.every(item => item.ready && isPresent(item, now)),
@@ -89,7 +94,7 @@ export function projectRoom(room: StoredRoom, viewerId: string, now: number, voi
     },
   }
 }
-export function projectAgentObservation(room: StoredRoom, seatId: string, now: number): AgentObservation {
+export function projectAgentObservation(room: StoredRoom, seatId: string, now: number, options?: { channel?: VoiceChannel }): AgentObservation {
   const game = room.game
   const actor = game?.players.find(player => player.id === seatId)
   if (!game || !actor) throw new Error('Agent observation requires an active seat.')
@@ -100,12 +105,16 @@ export function projectAgentObservation(room: StoredRoom, seatId: string, now: n
   const recent = publicEvents.slice(-100)
   const oldestRecentSequence = recent[0]?.sequence ?? 0
   const olderBallots = publicEvents.filter(event => event.sequence < oldestRecentSequence && event.revealedBallots).slice(-12)
+  const mafiaSpeech = options?.channel === 'mafia' && actor.alive && actor.role === 'mafia' && game.phase === 'night'
   const legalActions: AgentObservation['legalActions'] = [{ type: 'pass', targetIds: [] }]
-  if (actor.alive && game.phase === 'discussion') legalActions.unshift({ type: 'speak', targetIds: [] })
-  if (actor.alive && game.phase === 'vote' && !(seatId in game.ballots)) legalActions.unshift({ type: 'vote', targetIds: legalMatchTargets(game, seatId, 'vote') })
-  if (actor.alive && game.phase === 'night' && actor.role !== 'villager' && !(seatId in game.nightActions)) legalActions.unshift({ type: 'night', targetIds: legalMatchTargets(game, seatId, 'night') })
+  if (mafiaSpeech) legalActions.unshift({ type: 'speak', targetIds: [] })
+  else {
+    if (actor.alive && game.phase === 'discussion') legalActions.unshift({ type: 'speak', targetIds: [] })
+    if (actor.alive && game.phase === 'vote' && !(seatId in game.ballots)) legalActions.unshift({ type: 'vote', targetIds: legalMatchTargets(game, seatId, 'vote') })
+    if (actor.alive && game.phase === 'night' && actor.role !== 'villager' && !(seatId in game.nightActions)) legalActions.unshift({ type: 'night', targetIds: legalMatchTargets(game, seatId, 'night') })
+  }
   return {
-    roomId: room.id, gameId: game.id, phaseId: game.phaseId, decisionWindowId: `${game.phaseId}:${seatId}`,
+    roomId: room.id, gameId: game.id, phaseId: game.phaseId, decisionWindowId: mafiaSpeech ? `${game.phaseId}:${seatId}:mafia-speech` : `${game.phaseId}:${seatId}`,
     observationVersion, seatId, round: game.round, phase: game.phase, deadline: game.deadline,
     players: publicSeats(room, now), publicEvents: [...olderBallots, ...recent].map(eventView),
     ownKnowledge: {

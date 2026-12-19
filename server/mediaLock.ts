@@ -1,5 +1,13 @@
 const writers = new Map<string, Promise<unknown>>()
 
+export function publicMediaRoomName(roomId: string, gameId: string): string {
+  return `mafia-${roomId}-${gameId}`
+}
+
+export function mafiaMediaRoomName(roomId: string, gameId: string, phaseId: string): string {
+  return `mafia-${roomId}-${gameId}-mafia-${phaseId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+}
+
 /** Serialize Cloud permission writes with webhook reads in the single coordinator deployment. */
 export async function withMediaRoomLock<T>(roomName: string, work: () => Promise<T>): Promise<T> {
   const prior = writers.get(roomName) ?? Promise.resolve()

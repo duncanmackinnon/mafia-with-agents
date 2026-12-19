@@ -238,7 +238,7 @@ function RoundRibbon({ room, clock }: { room: RoomView; clock: ReturnType<typeof
   return <div className="round-ribbon"><div className="round-number"><span>{preNight ? 'OPENING' : 'ROUND'}</span><strong>{preNight ? '00' : String(room.round).padStart(2, '0')}</strong></div><ol aria-label="Round progress">{steps.map((step, index) => <li key={step.phase} className={step.phase === room.phase ? 'is-current' : current > index ? 'is-past' : ''} aria-current={step.phase === room.phase ? 'step' : undefined}>{current > index ? <Check size={15} /> : step.icon}<span>{step.label}</span></li>)}</ol><div className={`phase-timer ${clock.seconds !== null && clock.seconds <= 20 ? 'is-urgent' : ''}`} role="timer" aria-live="off" aria-label={clock.text ? `${clock.text} remaining` : 'Waiting for the next phase'}><span>{clock.text ? 'TIME LEFT' : room.phase === 'role-reveal' ? 'GET ACQUAINTED' : 'AT THE TABLE'}</span><strong>{clock.text ?? `${room.seats.filter((seat) => seat.alive).length} alive`}</strong></div></div>
 }
 
-function SpeakerSpotlight({ room }: { room: RoomView }) {
+function SpeakerSpotlight({ room, self }: { room: RoomView; self: SelfView }) {
   const activeHumans = room.seats.filter((seat) => seat.isHuman && seat.alive && room.humanSpeakingIds.includes(seat.id))
   const humanCaptions = room.seats.flatMap((seat) => {
     const caption = seat.isHuman && seat.alive ? room.humanCaptions?.find((item) => item.seatId === seat.id && item.text.trim()) : undefined
@@ -248,6 +248,25 @@ function SpeakerSpotlight({ room }: { room: RoomView }) {
   const lastSpeech = room.transcript.filter((event) => event.kind === 'speech').at(-1)
   const current = room.floor.status === 'speaking' && activeHumans.length === 0 && humanCaptions.length === 0
   if (room.phase === 'game-over') return null
+  if (room.phase === 'night' && self.capabilities.mafiaChat) {
+    const mafiaSpeakingIds = self.mafiaSpeakingIds ?? []
+    const activeMafiaHumans = room.seats.filter((seat) => seat.isHuman && seat.alive && mafiaSpeakingIds.includes(seat.id))
+    const mafiaCaptions = room.seats.flatMap((seat) => {
+      const caption = seat.isHuman && seat.alive ? self.mafiaCaptions?.find((item) => item.seatId === seat.id && item.text.trim()) : undefined
+      return caption ? [{ seat, text: caption.text }] : []
+    })
+    const mafiaFloor = self.mafiaFloor ?? { status: 'idle' as const }
+    const mafiaBot = room.seats.find((seat) => seat.id === mafiaFloor.speakerId)
+    const lastMafiaSpeech = self.mafiaMessages.filter((event) => event.round === room.round && event.phase === 'night').at(-1)
+    const mafiaCurrent = mafiaFloor.status === 'speaking' && activeMafiaHumans.length === 0 && mafiaCaptions.length === 0
+    return <div className={`table-spotlight discussion-spotlight mafia-night-spotlight ${mafiaCurrent ? 'has-speaker' : ''} ${mafiaCaptions.length ? 'has-human-captions' : ''}`}>
+      <div className="live-label mafia-live-label"><LockKeyhole size={11} />{activeMafiaHumans.length || mafiaCurrent ? 'Mafia speaking' : mafiaCaptions.length ? 'Mafia live captions' : mafiaFloor.status === 'preparing' ? 'Partner replying' : 'Private Mafia channel'}</div>
+      <div className="spotlight-speakers">{activeMafiaHumans.length ? activeMafiaHumans.map((seat) => <span className="human-speaker-chip is-mafia-chip" key={seat.id}><AudioLines size={14} />{seat.name}</span>) : <h2>{mafiaCaptions.length ? 'Between partners' : mafiaCurrent || mafiaFloor.status === 'preparing' ? mafiaBot?.name ?? 'Your partner' : 'Mafia night channel'}</h2>}</div>
+      {mafiaCaptions.length ? <section className="human-live-captions" aria-label="Live Mafia captions" aria-live="polite" aria-relevant="additions text" tabIndex={0}>
+        {mafiaCaptions.map(({ seat, text }) => <article className="human-live-caption is-mafia-caption" key={seat.id} aria-label={`${seat.name}, live Mafia caption`}><div className="human-caption-byline"><strong>{seat.name}</strong><span>Private · Live caption</span></div><p>{text}</p></article>)}
+      </section> : <div className="spotlight-quote">{activeMafiaHumans.length ? <p className="spotlight-idle">Waiting for private captions…</p> : mafiaFloor.caption && (mafiaCurrent || mafiaFloor.status === 'interrupted') ? <><p>“{mafiaFloor.caption}”</p><span className="caption-status">{mafiaFloor.status === 'interrupted' ? 'Interrupted' : 'Private · Live caption'}</span></> : mafiaFloor.status === 'preparing' ? null : lastMafiaSpeech ? <><p>“{lastMafiaSpeech.text}”</p><span className="caption-status">{lastMafiaSpeech.speaker} · Mafia only{lastMafiaSpeech.interrupted ? ' · Interrupted' : ''}</span></> : <p className="spotlight-idle">Only living Mafia can hear or read this channel.</p>}</div>}
+    </div>
+  }
   if (room.phase !== 'discussion') return <div className={`table-spotlight phase-spotlight spotlight-${room.phase}`}><div className="spotlight-symbol" aria-hidden="true">{room.phase === 'night' ? <Moon size={36} /> : room.phase === 'vote' ? <Fingerprint size={36} /> : room.phase === 'dawn' ? <Sun size={36} /> : room.phase === 'verdict' ? <Shield size={36} /> : <LockKeyhole size={34} />}</div><h2>{PHASE_LABEL[room.phase]}</h2></div>
   return <div className={`table-spotlight discussion-spotlight ${current ? 'has-speaker' : ''} ${humanCaptions.length ? 'has-human-captions' : ''}`}>
     <div className="live-label">{activeHumans.length || current ? 'Speaking' : humanCaptions.length ? 'Live captions' : room.floor.status === 'preparing' ? 'Preparing a reply' : room.round === 0 ? 'Before Night 1' : 'Discussion'}</div>
@@ -300,28 +319,31 @@ function TextComposer({ onSubmit, disabled, placeholder = 'Make your case to the
 
 type AudioControlProps = Pick<RoomExperienceProps, 'audio' | 'localRoom' | 'onConnectAudio' | 'onMicrophoneToggle' | 'onPlaybackChange' | 'onPushToTalk'>
 
-function AudioControls({ audio, localRoom, micAllowed, onConnectAudio, onMicrophoneToggle, onPlaybackChange, onPushToTalk }: AudioControlProps & { micAllowed: boolean }) {
+function AudioControls({ audio, localRoom, micAllowed, privateChannel = false, onConnectAudio, onMicrophoneToggle, onPlaybackChange, onPushToTalk }: AudioControlProps & { micAllowed: boolean; privateChannel?: boolean }) {
   const press = () => { void Promise.resolve(onPushToTalk(true)).catch(() => undefined) }
   const release = useCallback(() => { void Promise.resolve(onPushToTalk(false)).catch(() => undefined) }, [onPushToTalk])
   const usesPushToTalk = !localRoom && audio.pushToTalk
+  const onExpectedChannel = !privateChannel || localRoom || audio.channel === 'mafia'
   useEffect(() => {
     if (!usesPushToTalk) return
     window.addEventListener('blur', release)
     return () => { window.removeEventListener('blur', release); release() }
   }, [usesPushToTalk, release])
   useEffect(() => {
-    if (usesPushToTalk && (!audio.connected || audio.connecting || !micAllowed)) release()
-  }, [usesPushToTalk, audio.connected, audio.connecting, micAllowed, release])
+    if (usesPushToTalk && (!audio.connected || !onExpectedChannel || audio.connecting || !micAllowed)) release()
+  }, [usesPushToTalk, audio.connected, onExpectedChannel, audio.connecting, micAllowed, release])
 
   if (!audio.available) return null
-  if (audio.connected && audio.connecting) return <span className="text-table-label" role="status"><Wifi size={16} /> Reconnecting audio…</span>
-  if (!audio.connected) return <button type="button" className="button button-subtle audio-join-button" disabled={audio.connecting} onClick={() => void Promise.resolve(onConnectAudio()).catch(() => undefined)}><Headphones size={17} />{audio.connecting ? 'Connecting audio…' : localRoom ? 'Enable computer voices' : 'Join room audio'}</button>
+  if (audio.connected && audio.connecting) return <span className="text-table-label" role="status"><Wifi size={16} /> {privateChannel ? 'Switching to Mafia audio…' : 'Reconnecting audio…'}</span>
+  if (!audio.connected || !onExpectedChannel) return <button type="button" className="button button-subtle audio-join-button" disabled={audio.connecting} onClick={() => void Promise.resolve(onConnectAudio()).catch(() => undefined)}><Headphones size={17} />{audio.connecting ? (privateChannel ? 'Connecting Mafia audio…' : 'Connecting audio…') : localRoom ? (privateChannel ? 'Enable partner voices' : 'Enable computer voices') : privateChannel ? 'Join Mafia audio' : 'Join room audio'}</button>
 
   const micOn = audio.micEnabled && micAllowed
-  const muteLabel = audio.playbackEnabled ? 'Mute room audio' : 'Enable room audio'
+  const muteLabel = privateChannel
+    ? (audio.playbackEnabled ? 'Mute Mafia audio' : 'Enable Mafia audio')
+    : (audio.playbackEnabled ? 'Mute room audio' : 'Enable room audio')
   return <div className="audio-control-row">
     {!localRoom && (usesPushToTalk ? <button
-      type="button" className={`microphone-button ${micOn ? 'is-on' : ''}`} disabled={!micAllowed}
+      type="button" className={`microphone-button ${privateChannel ? 'is-private-mic' : ''} ${micOn ? 'is-on' : ''}`} disabled={!micAllowed}
       onPointerDown={(event) => {
         if (!event.isPrimary || event.button !== 0) return
         event.currentTarget.setPointerCapture?.(event.pointerId)
@@ -339,10 +361,10 @@ function AudioControls({ audio, localRoom, micAllowed, onConnectAudio, onMicroph
         release()
       }}
     ><Mic size={19} />{micAllowed ? 'Hold to talk' : 'Mic paused'}</button> : <button
-      type="button" className={`microphone-button ${micOn ? 'is-on' : ''}`} disabled={!micAllowed}
+      type="button" className={`microphone-button ${privateChannel ? 'is-private-mic' : ''} ${micOn ? 'is-on' : ''}`} disabled={!micAllowed}
       onClick={() => void Promise.resolve(onMicrophoneToggle()).catch(() => undefined)}
-      aria-label={!micAllowed ? 'Microphone paused for this phase' : micOn ? 'Mute microphone' : 'Unmute microphone'}
-    >{micOn ? <Mic size={19} /> : <MicOff size={19} />}<span>{!micAllowed ? 'Mic paused' : micOn ? 'Mic is on' : 'Mic is off'}</span></button>)}
+      aria-label={!micAllowed ? 'Microphone paused for this phase' : privateChannel ? (micOn ? 'Mute Mafia microphone' : 'Unmute Mafia microphone') : micOn ? 'Mute microphone' : 'Unmute microphone'}
+    >{micOn ? <Mic size={19} /> : <MicOff size={19} />}<span>{!micAllowed ? 'Mic paused' : privateChannel ? (micOn ? 'Mafia mic on' : 'Mafia mic off') : micOn ? 'Mic is on' : 'Mic is off'}</span></button>)}
     <button type="button" className={`square-button playback-button ${!audio.playbackEnabled ? 'needs-unlock' : ''}`} aria-label={muteLabel} title={muteLabel} onClick={() => void Promise.resolve(onPlaybackChange(!audio.playbackEnabled)).catch(() => undefined)}>{audio.playbackEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}</button>
   </div>
 }
@@ -412,6 +434,37 @@ function ActionDock({ snapshot, selectedTarget, pending, connected, onCommand, o
     detail = event?.text ?? (dawn ? 'Resolving night actions…' : 'Counting votes…')
     icon = dawn ? <Sun size={25} /> : <Shield size={25} />
   }
+  if (room.phase === 'night' && self.capabilities.mafiaChat) {
+    const livingPartners = self.teammates.filter((partner) => room.seats.some((seat) => seat.id === partner.id && seat.alive))
+    const tonightMessages = self.mafiaMessages.filter((event) => event.round === room.round && event.phase === 'night').slice(-4)
+    const partnerSummary = livingPartners.length
+      ? `Only you and ${livingPartners.map((partner) => partner.name).join(', ')} can hear or read this.`
+      : 'Only living Mafia can hear or read this channel.'
+    return <section className="action-dock mafia-night-dock" aria-label="Your game action">
+      <div className="phase-action-row">
+        <span className="dock-symbol" aria-hidden="true">{icon}</span>
+        <div className="dock-copy"><h2>{title}</h2><p>{detail}</p></div>
+        {control}
+      </div>
+      <div className="mafia-night-channel" aria-label="Private Mafia channel">
+        <div className="mafia-channel-header">
+          <div className="mafia-channel-title">
+            <span className="mafia-channel-badge"><LockKeyhole size={12} /> Private · Mafia only</span>
+            <p>{partnerSummary}</p>
+          </div>
+          <AudioControls
+            {...audioProps}
+            privateChannel
+            micAllowed={self.capabilities.mafiaChat && connected && !room.suspended && (Boolean(audioProps.localRoom) || audioProps.audio.channel === 'mafia')}
+          />
+        </div>
+        {tonightMessages.length > 0 && <div className="mafia-night-messages" aria-label="Mafia night messages">
+          {tonightMessages.map((event) => <p key={event.id}><strong>{event.speaker}:</strong> {event.text}</p>)}
+        </div>}
+        <TextComposer privateChannel disabled={blocked} placeholder="Whisper to your Mafia partners…" onSubmit={(text) => onCommand({ type: 'mafia-chat', payload: { text } })} />
+      </div>
+    </section>
+  }
   return <section className="action-dock phase-action-dock" aria-label="Your game action">
     <span className="dock-symbol" aria-hidden="true">{icon}</span>
     <div className="dock-copy"><h2>{title}</h2><p>{detail}</p></div>
@@ -443,7 +496,7 @@ function AudioSettings({ open, onClose, audio, localRoom, waitingForMatch, onMic
         <Headphones size={23} aria-hidden="true" />
         <div>
           <strong>{label}</strong>
-          <p>{audio.connecting ? 'Connecting…' : audio.connected ? 'Connected' : waitingForMatch ? 'Joins automatically once the cards are dealt.' : audio.available ? 'Ready to connect.' : 'This table is text only.'}</p>
+          <p>{audio.connecting ? 'Connecting…' : audio.connected ? (audio.channel === 'mafia' ? 'Connected to private Mafia channel' : 'Connected') : waitingForMatch ? 'Joins automatically once the cards are dealt.' : audio.available ? 'Ready to connect.' : 'This table is text only.'}</p>
           {localRoom && (audio.available || waitingForMatch) && <p>Listen to computer players and reply in text.</p>}
         </div>
       </div>
@@ -459,7 +512,7 @@ function AudioSettings({ open, onClose, audio, localRoom, waitingForMatch, onMic
         </select>
       </>}
       <label className="settings-toggle"><span><strong>Push to talk</strong><span>Hold the talk button to use your microphone.</span></span><input type="checkbox" checked={audio.pushToTalk} onChange={(event) => void Promise.resolve(onPushToTalkChange(event.target.checked)).catch(() => undefined)} /></label>
-      <p className="gentle-note"><LockKeyhole size={15} /> The microphone is available only during discussion while you’re alive.</p>
+      <p className="gentle-note"><LockKeyhole size={15} /> The microphone is available during discussion while you’re alive, and in the private Mafia channel at night if you’re Mafia.</p>
     </div>}
     {audio.error && <p className="form-error" role="alert"><Info size={16} />{audio.error}</p>}
   </Dialog>
@@ -515,7 +568,7 @@ export function RoomExperience(props: RoomExperienceProps) {
       {(room.budget.mode === 'text' || (room.voice.enabled && !room.voice.available)) && <div className="room-alert" role="status"><MessageCircle size={16} /><span>This table is continuing in text mode.</span></div>}
       <RoundRibbon room={room} clock={clock} />
       <main className="match-layout" id="room-main" tabIndex={-1}><div className="match-table-column">{room.phase === 'game-over' && <MatchResults snapshot={snapshot} onCommand={onCommand} pending={pending || !connected} />}
-        <section className={`cinema-table player-count-${room.playerCount} ${room.phase === 'game-over' ? 'results-table' : ''}`} aria-label="Players at the Mafia table"><div className="felt-table" aria-hidden="true" /><div className="table-roster" role={canSelect ? 'group' : undefined} aria-label={canSelect ? 'Choose your target' : undefined}>{room.seats.map((seat, index) => <div className={`table-seat-position position-${index}`} key={seat.id}><SeatCard seat={seat} selfId={self.seatId} hostId={room.hostId} speaking={room.humanSpeakingIds.includes(seat.id) || (room.floor.status === 'speaking' && room.floor.speakerId === seat.id && room.humanSpeakingIds.length === 0)} selected={selectedTarget === seat.id && self.legalTargetIds.includes(seat.id)} selectable={canSelect && self.legalTargetIds.includes(seat.id)} onSelect={(seatId) => setSelection({ phaseId: room.phaseId, seatId })} votes={['verdict', 'game-over'].includes(room.phase) ? votes[seat.id] : undefined} investigation={investigationsBySeat.get(seat.id)} /></div>)}<SpeakerSpotlight room={room} /></div></section>
+        <section className={`cinema-table player-count-${room.playerCount} ${room.phase === 'game-over' ? 'results-table' : ''}`} aria-label="Players at the Mafia table"><div className="felt-table" aria-hidden="true" /><div className="table-roster" role={canSelect ? 'group' : undefined} aria-label={canSelect ? 'Choose your target' : undefined}>{room.seats.map((seat, index) => <div className={`table-seat-position position-${index}`} key={seat.id}><SeatCard seat={seat} selfId={self.seatId} hostId={room.hostId} speaking={room.phase === 'night' ? Boolean(self.capabilities.mafiaChat && (self.mafiaSpeakingIds?.includes(seat.id) || (self.mafiaFloor?.status === 'speaking' && self.mafiaFloor.speakerId === seat.id && !(self.mafiaSpeakingIds?.length)))) : room.humanSpeakingIds.includes(seat.id) || (room.floor.status === 'speaking' && room.floor.speakerId === seat.id && room.humanSpeakingIds.length === 0)} selected={selectedTarget === seat.id && self.legalTargetIds.includes(seat.id)} selectable={canSelect && self.legalTargetIds.includes(seat.id)} onSelect={(seatId) => setSelection({ phaseId: room.phaseId, seatId })} votes={['verdict', 'game-over'].includes(room.phase) ? votes[seat.id] : undefined} investigation={investigationsBySeat.get(seat.id)} /></div>)}<SpeakerSpotlight room={room} self={self} /></div></section>
         {showPrivateBanner && <section className={`private-result-banner ${noticeTone}`} aria-label="Private night result" role="status"><span className="private-result-icon" aria-hidden="true">{self.role === 'sheriff' ? <Eye size={18} /> : <LockKeyhole size={18} />}</span><div className="private-result-copy"><span className="tiny-label">FOR YOUR EYES ONLY</span><p>{self.privateNotice}</p></div><div className="private-result-actions"><button type="button" className="quiet-button private-result-notes" onClick={() => setPrivateOpen(true)}>Notes</button><button type="button" className="square-button private-result-dismiss" aria-label="Hide private night result" onClick={() => setDismissedNoticeKey(noticeKey)}><X size={16} /></button></div></section>}
         {room.phase !== 'game-over' && <ActionDock snapshot={snapshot} selectedTarget={selectedTarget} pending={pending} connected={connected} onCommand={onCommand} onReveal={() => setPrivateOpen(true)} audioProps={props} />}
         <VoteLedger room={room} />

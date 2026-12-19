@@ -36,7 +36,7 @@ class Controller:
         future = asyncio.get_running_loop().create_future()
         self.requests[request_id] = future
         try:
-            await self.send({'type': 'reserve', 'code': room.code, 'gameId': room.game_id,
+            await self.send({'type': 'reserve', 'code': room.code, 'channel': room.channel, 'gameId': room.game_id,
                              'phaseId': room.phase_id, 'seatId': seat_id, 'seconds': seconds, 'requestId': request_id})
             return await asyncio.wait_for(future, timeout=3)
         finally:
@@ -46,38 +46,49 @@ class Controller:
         async for raw in self.socket:
             message = json.loads(raw)
             kind, code = message.get('type'), message.get('code')
+            has_channel = 'channel' in message and message.get('channel') is not None
+            channel = message.get('channel', 'public')
+            key = (code, channel)
             if kind == 'reservation':
                 future = self.requests.get(message.get('requestId'))
                 if future and not future.done():
                     future.set_result(message)
                 elif message.get('reservation'):
-                    await self.send({'type': 'settle', 'code': message['code'], 'gameId': message['gameId'],
+                    await self.send({'type': 'settle', 'code': message['code'], 'channel': message.get('channel', 'public'),
+                                     'gameId': message['gameId'],
                                      'reservationId': message['reservation']['reservationId'], 'undispatched': True})
             elif kind == 'room.start':
-                old = self.rooms.pop(code, None)
+                old = self.rooms.pop(key, None)
                 if old:
                     await old.close()
                 room = VoiceRoom(self, message)
-                self.rooms[code] = room
+                self.rooms[key] = room
                 room.start_task = asyncio.create_task(room.start())
-            elif code in self.rooms:
-                room = self.rooms[code]
+            elif kind == 'cancel':
+                targets = [self.rooms[key]] if has_channel and key in self.rooms else [
+                    room for (room_code, _), room in list(self.rooms.items()) if room_code == code
+                ]
+                for room in targets:
+                    await room.cancel(message.get('utteranceId'))
+            elif kind == 'room.stop':
+                keys = [key] if has_channel else [k for k in list(self.rooms.keys()) if k[0] == code]
+                for target_key in keys:
+                    room = self.rooms.pop(target_key, None)
+                    if room:
+                        await room.close()
+            elif key in self.rooms:
+                room = self.rooms[key]
                 if kind == 'room.permissions':
                     await room.permissions(message)
                 elif kind == 'speak':
                     await room.cancel()
                     room.speech_task = asyncio.create_task(room.speak(message))
-                elif kind == 'cancel':
-                    await room.cancel(message.get('utteranceId'))
                 elif kind == 'warm':
                     if message.get('gameId') == room.game_id and message.get('phaseId') == room.phase_id:
                         room.warm(message['voiceId'])
                 elif kind == 'room.lease':
                     if message.get('gameId') == room.game_id:
                         room.set_lease(message['leaseUntil'])
-                elif kind == 'room.stop':
-                    self.rooms.pop(code, None)
-                    await room.close()
 
     async def close(self):
         for future in self.requests.values():
@@ -88,9 +99,12 @@ class Controller:
 
 
 class VoiceRoom:
+    channel = 'public'
+
     def __init__(self, controller, config):
         self.controller, self.config = controller, config
         self.code, self.game_id, self.phase_id = config['code'], config['gameId'], config['phaseId']
+        self.channel = config.get('channel', 'public')
         self.allowed = set(config['allowedSeatIds'])
         self.room = rtc.Room()
         self.source = rtc.AudioSource(24000, 1, queue_size_ms=100)
@@ -112,7 +126,7 @@ class VoiceRoom:
             await asyncio.sleep(max(0, lease_until / 1000 - time.time() - 0.15))
             await self.close()
             with contextlib.suppress(Exception):
-                await self.controller.send({'type': 'failure', 'code': self.code, 'gameId': self.game_id})
+                await self.controller.send({'type': 'failure', 'code': self.code, 'channel': self.channel, 'gameId': self.game_id})
         self.lease_task = asyncio.create_task(expires())
 
     async def connect_voice(self, voice_id):
@@ -132,12 +146,12 @@ class VoiceRoom:
         task.add_done_callback(self.warm_tasks.discard)
 
     async def event(self, kind, phase_id=None, **extra):
-        await self.controller.send({'type': 'event', 'code': self.code, 'gameId': self.game_id,
-                                   'event': {'type': kind, 'code': self.code, 'gameId': self.game_id,
+        await self.controller.send({'type': 'event', 'code': self.code, 'channel': self.channel, 'gameId': self.game_id,
+                                   'event': {'type': kind, 'code': self.code, 'channel': self.channel, 'gameId': self.game_id,
                                              'phaseId': phase_id or self.phase_id, **extra}})
 
     async def settle(self, reservation_id, maximum, confirmed=False, undispatched=False):
-        await self.controller.send({'type': 'settle', 'code': self.code, 'gameId': self.game_id,
+        await self.controller.send({'type': 'settle', 'code': self.code, 'channel': self.channel, 'gameId': self.game_id,
                                    'reservationId': reservation_id, 'maximumMicros': maximum,
                                    'confirmed': confirmed, 'undispatched': undispatched})
 
@@ -181,7 +195,7 @@ class VoiceRoom:
             await self.room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
         except Exception:
             LOG.exception('Media room connection failed')
-            await self.controller.send({'type': 'failure', 'code': self.code, 'gameId': self.game_id})
+            await self.controller.send({'type': 'failure', 'code': self.code, 'channel': self.channel, 'gameId': self.game_id})
 
     def activate(self, seat):
         if not self.closed and seat not in self.muted and seat in self.allowed and seat in self.tracks and seat not in self.streams:
@@ -282,7 +296,7 @@ class VoiceRoom:
             raise
         except Exception:
             LOG.exception('A microphone transcription stream failed')
-            await self.controller.send({'type': 'failure', 'code': self.code, 'gameId': self.game_id})
+            await self.controller.send({'type': 'failure', 'code': self.code, 'channel': self.channel, 'gameId': self.game_id})
         finally:
             await stream.aclose()
             if lease and lease.get('reservation'):
@@ -384,7 +398,7 @@ class VoiceRoom:
                 committed = text if finished else completed_text(text, played, alignment)
                 await self.event('playback-ended', phase_id, seatId=message['seatId'], utteranceId=utterance_id, text=committed)
                 if dispatched and not finished and self.gate.accepts(utterance_id):
-                    await self.controller.send({'type': 'failure', 'code': self.code, 'gameId': self.game_id})
+                    await self.controller.send({'type': 'failure', 'code': self.code, 'channel': self.channel, 'gameId': self.game_id})
 
     async def close(self):
         if self.closed:

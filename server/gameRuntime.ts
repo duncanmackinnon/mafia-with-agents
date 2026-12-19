@@ -72,11 +72,12 @@ export const roomService = createRoomService({
   maxRooms: Number(process.env.MAX_ACTIVE_ROOMS || 10),
   agentPolicy: async (observation, options) => {
     const runtime = await runtimeFor(observation)
-    if (observation.phase === 'discussion') {
+    const mafiaSpeech = observation.phase === 'night' && observation.ownKnowledge.role === 'mafia' && observation.legalActions.some((action) => action.type === 'speak')
+    if (observation.phase === 'discussion' || mafiaSpeech) {
       const entry = runtimes.get(observation.gameId)
       if (entry) {
         const voiceId = await voiceFor(entry.code, observation.gameId, observation.seatId)
-        if (voiceId) voiceBridge.warmVoice({ code: entry.code, gameId: observation.gameId, phaseId: observation.phaseId, voiceId })
+        if (voiceId) voiceBridge.warmVoice({ code: entry.code, gameId: observation.gameId, phaseId: observation.phaseId, voiceId, channel: mafiaSpeech ? 'mafia' : 'public' })
       }
     }
     const decision = await runtime.decide(observation, options)

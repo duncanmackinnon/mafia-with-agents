@@ -243,6 +243,12 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
       room.floor = { status: 'idle' }
       room.humanSpeakingIds = []
       room.humanCaptions = {}
+      room.mafiaFloor = { status: 'idle' }
+      room.mafiaHumanSpeakingIds = []
+      room.mafiaHumanCaptions = {}
+      room.mafiaSpeechCounts = {}
+      room.mafiaYieldedObservations = {}
+      room.mafiaNextAgentAt = game.phase === 'night' ? now + 1200 : now + 700
       room.nextAgentAt = now + 700
       room.speechCounts = {}
       room.yieldedObservations = {}
@@ -253,6 +259,10 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
       room.nextAgentAt = now + 600
       room.revision += 1
       changed = true
+    } else if ((room.mafiaFloor?.status ?? 'idle') !== 'idle' && now >= (room.mafiaNextAgentAt ?? 0)) {
+      room.mafiaFloor = { status: 'idle' }
+      room.mafiaNextAgentAt = now + 600
+      changed = true
     }
 
     const actors = game.players.filter(
@@ -261,8 +271,16 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
 
     if ((game.phase === 'night' || game.phase === 'vote') && phaseElapsed >= 500) {
       const kind = game.phase
+      const livingHumanMafia = kind === 'night'
+        ? game.players.filter((player) => player.alive && player.isHuman && player.role === 'mafia' && !room.members.find((m) => m.id === player.id)?.proxy)
+        : []
+      const mafiaCoordinating = kind === 'night'
+        && livingHumanMafia.length > 0
+        && livingHumanMafia.some((player) => !(player.id in game.nightActions))
+        && (game.deadline === null || game.deadline - now > 12_000)
       for (const actor of actors) {
         if (kind === 'night' && actor.role === 'villager') continue
+        if (kind === 'night' && actor.role === 'mafia' && mafiaCoordinating) continue
         const ledger = kind === 'night' ? game.nightActions : game.ballots
         if (actor.id in ledger) continue
         const observation = projectAgentObservation(room, actor.id, now)
@@ -276,6 +294,40 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
           /* Skip invalid candidate if phase raced. */
         }
         break
+      }
+      if (
+        mafiaCoordinating
+        && (room.mafiaFloor?.status ?? 'idle') === 'idle'
+        && now >= (room.mafiaNextAgentAt ?? 0)
+        && now - (room.mafiaLastHumanSpeechAt ?? 0) >= 600
+      ) {
+        const mafiaActors = actors.filter((actor) => actor.role === 'mafia')
+        const ordered = mafiaActors
+          .filter((actor) => room.mafiaYieldedObservations?.[actor.id] !== projectAgentObservation(room, actor.id, now, { channel: 'mafia' }).observationVersion)
+          .sort((a, b) => (room.mafiaSpeechCounts?.[a.id] ?? 0) - (room.mafiaSpeechCounts?.[b.id] ?? 0) || a.id.localeCompare(b.id))
+        const nextSpeaker = ordered[0]
+        if (nextSpeaker) {
+          const observation = projectAgentObservation(room, nextSpeaker.id, now, { channel: 'mafia' })
+          const decision = deterministicDecision(observation)
+          const text = decision.action.type === 'speak' ? decision.speechIntent?.text.trim().slice(0, 1200) : undefined
+          if (text) {
+            if (room.mafiaYieldedObservations) delete room.mafiaYieldedObservations[nextSpeaker.id]
+            submitMatchSpeech(game, nextSpeaker.id, text, now, true)
+            const utteranceId = randomUuid()
+            const durationMs = Math.min(5200, Math.max(2200, text.length * 38))
+            room.mafiaFloor = { status: 'speaking', speakerId: nextSpeaker.id, utteranceId, caption: text }
+            room.mafiaSpeechCounts ??= {}
+            room.mafiaSpeechCounts[nextSpeaker.id] = (room.mafiaSpeechCounts[nextSpeaker.id] ?? 0) + 1
+            room.mafiaLastAgentSeatId = nextSpeaker.id
+            room.mafiaNextAgentAt = now + durationMs
+            changed = true
+          } else {
+            room.mafiaYieldedObservations ??= {}
+            room.mafiaYieldedObservations[nextSpeaker.id] = observation.observationVersion
+            room.mafiaNextAgentAt = now + 200
+            changed = true
+          }
+        }
       }
     } else if (
       game.phase === 'discussion' &&
@@ -528,10 +580,17 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
             : 'Only the host can call the vote during discussion.',
         )
       }
+      const enteringNight = game.round === 0
       advanceMatch(game, now)
       room.floor = { status: 'idle' }
       room.humanSpeakingIds = []
       room.humanCaptions = {}
+      room.mafiaFloor = { status: 'idle' }
+      room.mafiaHumanSpeakingIds = []
+      room.mafiaHumanCaptions = {}
+      room.mafiaSpeechCounts = {}
+      room.mafiaYieldedObservations = {}
+      room.mafiaNextAgentAt = enteringNight ? now + 1200 : now + 600
       room.nextAgentAt = now + 600
       room.speechCounts = {}
       room.yieldedObservations = {}
@@ -545,6 +604,10 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
         room.lastHumanSpeechAt = now
         room.nextAgentAt = now + 900
         room.floor = { status: 'idle' }
+      } else {
+        room.mafiaLastHumanSpeechAt = now
+        room.mafiaNextAgentAt = now + 700
+        room.mafiaFloor = { status: 'idle' }
       }
     } else if (command.type === 'rematch') {
       if (!view.self.capabilities.rematch) throw new GameRuleError('NOT_HOST', 'Only the host can prepare the rematch after the game.')
@@ -553,6 +616,12 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
       room.floor = { status: 'idle' }
       room.humanSpeakingIds = []
       room.humanCaptions = {}
+      room.mafiaFloor = { status: 'idle' }
+      room.mafiaHumanSpeakingIds = []
+      room.mafiaHumanCaptions = {}
+      room.mafiaSpeechCounts = {}
+      room.mafiaYieldedObservations = {}
+      room.mafiaLastAgentSeatId = undefined
       room.members = room.members.filter((item) => !item.leftAt)
       room.members.forEach((item) => {
         item.ready = false
@@ -608,7 +677,7 @@ export function subscribeLocalRoom(
       onMissing('That room has expired.')
       return
     }
-    const key = `${snap.room.revision}:${snap.room.phaseId}:${snap.room.floor.status}:${snap.room.floor.utteranceId ?? ''}:${snap.self.submitted}:${snap.self.roleAcknowledged}:${snap.room.voice.available}`
+    const key = `${snap.room.revision}:${snap.room.phaseId}:${snap.room.floor.status}:${snap.room.floor.utteranceId ?? ''}:${snap.self.mafiaFloor?.status ?? ''}:${snap.self.mafiaFloor?.utteranceId ?? ''}:${snap.self.mafiaMessages.length}:${snap.self.submitted}:${snap.self.roleAcknowledged}:${snap.room.voice.available}`
     if (force || key !== lastKey) {
       lastKey = key
       onSnapshot(snap)

@@ -355,4 +355,45 @@ describe('shared room audio lifecycle', () => {
     await waitFor(() => expect(result.current.audio.connected).toBe(true))
     expect(request).toHaveBeenCalledTimes(2)
   })
+
+  it('switches living Mafia automatically into the private Mafia night channel and back to public at dawn while keeping Town on public', async () => {
+    const mafiaDay = fixture()
+    mafiaDay.self.role = 'mafia'
+    mafiaDay.self.teammates = [{ id: 'bot', name: 'Mara' }]
+    const { result, rerender } = renderHook(({ state, roomConnected }) => useRoomAudio(state, roomConnected), {
+      initialProps: { state: mafiaDay, roomConnected: true },
+    })
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+    expect(result.current.audio.channel).toBe('public')
+    expect(request).toHaveBeenLastCalledWith('/api/rooms/TABLE7/voice-token', {})
+    const publicRoom1 = livekit.Room.instances.at(-1)!
+
+    // Entering night as living Mafia switches to channel: 'mafia' and enables the mic.
+    const mafiaNight = structuredClone(mafiaDay)
+    mafiaNight.room.phase = 'night'
+    mafiaNight.room.phaseId = 'night-1'
+    mafiaNight.self.capabilities.speak = false
+    mafiaNight.self.capabilities.mafiaChat = true
+    rerender({ state: mafiaNight, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.channel).toBe('mafia'))
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+    expect(request).toHaveBeenLastCalledWith('/api/rooms/TABLE7/voice-token', { channel: 'mafia' })
+    expect(publicRoom1.disconnect).toHaveBeenCalled()
+    const mafiaRoom = livekit.Room.instances.at(-1)!
+    expect(mafiaRoom).not.toBe(publicRoom1)
+    await waitFor(() => expect(mafiaRoom.microphoneEnabled).toBe(true))
+
+    // Leaving night at dawn disconnects Mafia room and returns to public channel with mic off.
+    const mafiaDawn = structuredClone(mafiaDay)
+    mafiaDawn.room.phase = 'dawn'
+    mafiaDawn.room.phaseId = 'dawn-1'
+    mafiaDawn.self.capabilities.speak = false
+    mafiaDawn.self.capabilities.mafiaChat = false
+    rerender({ state: mafiaDawn, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.channel).toBe('public'))
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+    expect(request).toHaveBeenLastCalledWith('/api/rooms/TABLE7/voice-token', {})
+    expect(mafiaRoom.disconnect).toHaveBeenCalled()
+    expect(livekit.Room.instances.at(-1)!.microphoneEnabled).toBe(false)
+  })
 })

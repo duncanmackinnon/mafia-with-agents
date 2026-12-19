@@ -9,7 +9,7 @@ import {
 } from '../../src/domain/multiplayerEngine.js'
 import { rotatePersonaProfiles } from '../../src/domain/personalities.js'
 import { ALL_PERSONAS } from '../../src/domain/roster.js'
-import type { AgentDecision, AgentObservation, BudgetView, RoomCommand, RoomSnapshot } from '../../src/shared/rooms.js'
+import type { AgentDecision, AgentObservation, BudgetView, RoomCommand, RoomSnapshot, VoiceChannel } from '../../src/shared/rooms.js'
 import { createBudgetState, FREE_TEXT_NOTICE, GameBudget, type BudgetPurpose } from '../agents/budget.js'
 import { deterministicDecision } from '../agents/policy.js'
 import type { RoomMember, RoomStore, StoredRoom } from './model.js'
@@ -72,10 +72,10 @@ function shouldClearRoom(room: StoredRoom, currentTime: number, graceMs: number)
 }
 
 export interface RoomSpeech {
-  code: string; roomId: string; gameId: string; phaseId: string; utteranceId: string; seatId: string; text: string; voiceId?: string
+  code: string; roomId: string; gameId: string; phaseId: string; utteranceId: string; seatId: string; text: string; voiceId?: string; channel?: VoiceChannel
 }
 export interface VoiceEvent {
-  code: string; gameId: string; phaseId: string
+  code: string; gameId: string; phaseId: string; channel?: VoiceChannel
   type: 'human-speaking' | 'human-caption' | 'human-transcript' | 'playback-started' | 'playback-progress' | 'playback-ended'
   seatId?: string; speaking?: boolean; text?: string; utteranceId?: string
 }
@@ -88,8 +88,8 @@ export interface RoomServiceOptions {
   voiceAvailable?: boolean
   agentPolicy?: (observation: AgentObservation, options: { signal: AbortSignal; isCurrent: () => boolean }) => Promise<AgentDecision>
   onSpeech?: (speech: RoomSpeech) => Promise<void> | void
-  onSpeechCancelled?: (event: { code: string; utteranceId?: string }) => Promise<void> | void
-  onMediaPermissions?: (event: { code: string; gameId: string | null; phaseId: string; publishSeatIds: string[]; stopped: boolean }) => Promise<void> | void
+  onSpeechCancelled?: (event: { code: string; utteranceId?: string; channel?: VoiceChannel }) => Promise<void> | void
+  onMediaPermissions?: (event: { code: string; roomId?: string; gameId: string | null; phaseId: string; publishSeatIds: string[]; mafiaPublishSeatIds?: string[]; stopped: boolean }) => Promise<void> | void
   onRoomClosed?: (event: { code: string; gameId: string | null }) => Promise<void> | void
   onError?: (error: unknown) => void
   maxRooms?: number
@@ -151,27 +151,45 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     for (const [key, work] of pending) if (key.startsWith(`${code}:`) && (!phaseOnly || work.phaseId === phaseOnly)) { work.controller.abort(); pending.delete(key) }
   }
   // New evidence invalidates a reply still being drafted, never audio already dispatched.
-  function cancelDraft(code: string) {
-    const key = `${code}:speech`
-    pending.get(key)?.controller.abort()
-    pending.delete(key)
+  function cancelDraft(code: string, channel?: VoiceChannel) {
+    const keys = channel ? [`${code}:${channel === 'mafia' ? 'mafia-speech' : 'speech'}`] : [`${code}:speech`, `${code}:mafia-speech`]
+    for (const key of keys) {
+      pending.get(key)?.controller.abort()
+      pending.delete(key)
+    }
   }
-  function cancelSpeech(code: string, utteranceId?: string) {
-    cancelDraft(code)
-    void Promise.resolve(options.onSpeechCancelled?.({ code, utteranceId })).catch(report)
+  function cancelSpeech(code: string, utteranceId?: string, channel?: VoiceChannel) {
+    cancelDraft(code, channel)
+    void Promise.resolve(options.onSpeechCancelled?.({ code, utteranceId, ...(channel ? { channel } : {}) })).catch(report)
+  }
+  function clearMafiaVoiceState(room: StoredRoom) {
+    room.mafiaFloor = { status: 'idle' }
+    room.mafiaHumanSpeakingIds = []
+    room.mafiaHumanCaptions = {}
+    room.mafiaSpeechCounts = {}
+    room.mafiaYieldedObservations = {}
+    room.mafiaLastHumanSpeechAt = 0
+    room.mafiaLastAgentSeatId = undefined
+  }
+  function broadcastMafia(room: StoredRoom) {
+    for (const player of room.game?.players.filter(player => player.alive && player.role === 'mafia') ?? []) {
+      broadcast(room, player.id)
+    }
   }
   function schedulePurge(at: number) {
     if (at < nextPurgeAt) nextPurgeAt = at
   }
   function cleanupClosedRoom(code: string, room?: StoredRoom) {
     cancelWork(code)
-    cancelSpeech(code, room?.floor.utteranceId)
+    cancelSpeech(code)
     mediaSignatures.delete(code)
     void Promise.resolve(options.onMediaPermissions?.({
       code,
+      roomId: room?.id,
       gameId: room?.game?.id ?? null,
       phaseId: room?.game?.phaseId ?? (room ? `${room.id}:lobby` : 'closed'),
       publishSeatIds: [],
+      mafiaPublishSeatIds: [],
       stopped: true,
     })).catch(report)
     void Promise.resolve(options.onRoomClosed?.({ code, gameId: room?.game?.id ?? null })).catch(report)
@@ -182,14 +200,17 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     }
   }
   function mediaPermissions(room: StoredRoom) {
-    const publishSeatIds = room.game?.phase === 'discussion' && !room.suspendedAt && room.voiceEnabled && room.budget.mode === 'enhanced'
+    const voiceActive = !room.suspendedAt && room.voiceEnabled && room.budget.mode === 'enhanced'
+    const publishSeatIds = room.game?.phase === 'discussion' && voiceActive
       ? room.game.players.filter(player => player.isHuman && player.alive && room.members.some(member => member.id === player.id && !member.proxy && isPresent(member, now()))).map(player => player.id) : []
+    const mafiaPublishSeatIds = room.game?.phase === 'night' && voiceActive
+      ? room.game.players.filter(player => player.isHuman && player.alive && player.role === 'mafia' && room.members.some(member => member.id === player.id && !member.proxy && isPresent(member, now()))).map(player => player.id) : []
     const phaseId = room.game?.phaseId ?? `${room.id}:lobby`
     const stopped = !!room.suspendedAt || room.budget.mode === 'text' || !room.game || room.game.phase === 'game-over' || !room.members.some(member => isPresent(member, now()))
-    const signature = `${room.game?.id}:${phaseId}:${stopped}:${publishSeatIds.join(',')}`
+    const signature = `${room.game?.id}:${phaseId}:${stopped}:${publishSeatIds.join(',')}:${mafiaPublishSeatIds.join(',')}`
     if (mediaSignatures.get(room.code) === signature) return
     mediaSignatures.set(room.code, signature)
-    void Promise.resolve(options.onMediaPermissions?.({ code: room.code, gameId: room.game?.id ?? null, phaseId, publishSeatIds, stopped })).catch(report)
+    void Promise.resolve(options.onMediaPermissions?.({ code: room.code, roomId: room.id, gameId: room.game?.id ?? null, phaseId, publishSeatIds, mafiaPublishSeatIds, stopped })).catch(report)
   }
   function broadcast(room: StoredRoom, onlySeatId?: string) {
     for (const client of clients) {
@@ -285,6 +306,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
   async function applyCommand(code: string, guestHash: string, command: RoomCommand) {
     let wasPublic = command.type !== 'night' && command.type !== 'mafia-chat'
     let cancelledUtterance: string | undefined
+    let cancelledMafiaUtterance: string | undefined
     let becameSuspended = false
     const result = await store.transaction(code, room => {
       checkRoom(room); const member = requireMember(room, guestHash)
@@ -314,6 +336,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
             ...(persona ? { personality: persona.personality, voiceId: persona.voice.voiceId } : {}) }
         })
         room.game = createMultiplayerMatch({ id: randomUUID(), roleSeed: randomBytes(32).toString('hex'), seats, now: now() })
+        clearMafiaVoiceState(room)
         room.nextAgentAt = now() + 500; room.expiresAt = now() + RESUME_MS
       } else if (command.type === 'acknowledge') {
         if (!view.self.capabilities.acknowledge) throw new GameRuleError('WRONG_PHASE', 'Your role has already been acknowledged.')
@@ -322,7 +345,12 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         if (!game || member.id !== room.hostId || game.phase !== 'discussion') {
           throw new GameRuleError('WRONG_PHASE', game?.round === 0 ? 'Only the host can start Night 1 during opening discussion.' : 'Only the host can call the vote during discussion.')
         }
+        const enteringNight = game.round === 0
+        cancelledUtterance = room.floor.utteranceId
+        cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
         advanceMatch(game, now()); cancelWork(room.code); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+        clearMafiaVoiceState(room)
+        if (enteringNight) room.mafiaNextAgentAt = now() + 2500
         room.nextAgentAt = now() + 500; room.speechCounts = {}; room.yieldedObservations = {}
       } else if (command.type === 'vote' || command.type === 'night') {
         if (!view.self.capabilities[command.type]) throw new GameRuleError('ACTION_UNAVAILABLE', 'That action is not available now.')
@@ -335,10 +363,14 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         if (wasPublic) {
           room.lastHumanSpeechAt = now()
           if (room.floor.status === 'idle') room.nextAgentAt = now() + 400
+        } else {
+          room.mafiaLastHumanSpeechAt = now()
+          if ((room.mafiaFloor?.status ?? 'idle') === 'idle') room.mafiaNextAgentAt = now() + 400
         }
       } else if (command.type === 'rematch') {
         if (!view.self.capabilities.rematch) throw new GameRuleError('NOT_HOST', 'Only the host can prepare the rematch after the game.')
         cancelWork(code); room.game = null; room.agentNameSeed = randomInt(1, 0x7fffffff); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+        clearMafiaVoiceState(room)
         room.members = room.members.filter(item => !item.leftAt)
         room.members.forEach(item => { item.ready = false; item.proxy = false; item.controlEpoch += 1 })
         room.budgetState = createBudgetState(); room.budget = { capUsd: 3, spentUsd: 0, reservedUsd: 0, mode: 'enhanced' }
@@ -348,6 +380,8 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         member.leftAt = now(); member.disconnectedAt = now(); member.proxy = !!game; member.controlEpoch += 1
         room.humanSpeakingIds = room.humanSpeakingIds.filter(id => id !== member.id)
         if (room.humanCaptions) delete room.humanCaptions[member.id]
+        if (room.mafiaHumanSpeakingIds) room.mafiaHumanSpeakingIds = room.mafiaHumanSpeakingIds.filter(id => id !== member.id)
+        if (room.mafiaHumanCaptions) delete room.mafiaHumanCaptions[member.id]
         if (room.hostId === member.id) {
           const remaining = room.members.filter(item => !item.leftAt)
           const nextHost = remaining.filter(item => isPresent(item, now())).sort((a, b) => a.joinedAt - b.joinedAt)[0]
@@ -356,6 +390,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         }
         if (shouldClearRoom(room, now(), emptyRoomGraceMs)) {
           cancelledUtterance = room.floor.utteranceId
+          cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
           room.closed = true
         } else if (!room.members.some(item => isPresent(item, now()))) {
           const graceDeadline = emptyRoomDeadline(room, now(), emptyRoomGraceMs)
@@ -363,7 +398,9 @@ export function createRoomService(options: RoomServiceOptions = {}) {
           if (game && !room.suspendedAt) {
             becameSuspended = true
             room.suspendedAt = now(); room.remainingMs = Math.max(0, (game.deadline ?? now()) - now())
-            cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+            cancelledUtterance = room.floor.utteranceId; cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
+            room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+            clearMafiaVoiceState(room)
           }
         }
       }
@@ -380,15 +417,16 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     }
     if (command.type !== 'leave') checkRoom(result.room)
     schedulePurge(result.room.expiresAt)
-    if (command.type === 'statement' && result.room.floor.status === 'idle') cancelDraft(code)
+    if (command.type === 'statement' && result.room.floor.status === 'idle') cancelDraft(code, 'public')
+    if (command.type === 'mafia-chat' && (result.room.mafiaFloor?.status ?? 'idle') === 'idle') cancelDraft(code, 'mafia')
     if (cancelledUtterance || becameSuspended) {
-      cancelSpeech(code, cancelledUtterance)
+      cancelSpeech(code, cancelledUtterance, becameSuspended ? undefined : 'public')
       if (becameSuspended) cancelWork(code)
     }
+    if (cancelledMafiaUtterance && !becameSuspended) cancelSpeech(code, cancelledMafiaUtterance, 'mafia')
     if (wasPublic) broadcast(result.room)
-    else if (command.type === 'mafia-chat') {
-      for (const player of result.room.game?.players.filter(player => player.alive && player.role === 'mafia') ?? []) broadcast(result.room, player.id)
-    } else broadcast(result.room, result!.value)
+    else if (command.type === 'mafia-chat') broadcastMafia(result.room)
+    else broadcast(result.room, result!.value)
     return projectRoom(result.room, result!.value, now(), !!options.voiceAvailable)
   }
   router.post('/:code/commands', route(async (request, response) => {
@@ -400,10 +438,11 @@ export function createRoomService(options: RoomServiceOptions = {}) {
   function basicDecision(observation: AgentObservation): AgentDecision {
     return deterministicDecision(observation)
   }
-  async function launchAgent(room: StoredRoom, seatId: string, speaking: boolean, leaseEpoch: number) {
-    const key = `${room.code}:${speaking ? 'speech' : seatId}`
+  async function launchAgent(room: StoredRoom, seatId: string, speaking: boolean, leaseEpoch: number, channel: VoiceChannel = 'public') {
+    const mafiaSpeech = speaking && channel === 'mafia'
+    const key = `${room.code}:${speaking ? (mafiaSpeech ? 'mafia-speech' : 'speech') : seatId}`
     if (pending.has(key) || !room.game) return
-    const observation = projectAgentObservation(room, seatId, now())
+    const observation = projectAgentObservation(room, seatId, now(), mafiaSpeech ? { channel: 'mafia' } : undefined)
     const memberEpoch = room.members.find(member => member.id === seatId)?.controlEpoch ?? 0
     const controller = new AbortController()
     const work = { controller, phaseId: observation.phaseId, epoch: leaseEpoch, observationVersion: observation.observationVersion }
@@ -433,8 +472,31 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         const actor = game.players.find(player => player.id === seatId)
         const member = current.members.find(item => item.id === seatId)
         if (!actor?.alive || (actor.isHuman && !member?.proxy) || (member?.controlEpoch ?? 0) !== memberEpoch) return undefined
-        const fresh = projectAgentObservation(current, seatId, now())
+        const fresh = projectAgentObservation(current, seatId, now(), mafiaSpeech ? { channel: 'mafia' } : undefined)
         if (fresh.observationVersion !== observation.observationVersion || decision.gameId !== game.id || decision.phaseId !== game.phaseId || decision.seatId !== seatId || decision.decisionWindowId !== observation.decisionWindowId || decision.observationVersion !== observation.observationVersion) return undefined
+        if (mafiaSpeech) {
+          if (actor.role !== 'mafia' || game.phase !== 'night' || current.mafiaHumanSpeakingIds?.length || now() - (current.mafiaLastHumanSpeechAt ?? 0) < 400 || (current.mafiaFloor?.status ?? 'idle') !== 'idle') return undefined
+          const text = decision.action.type === 'speak' ? decision.speechIntent?.text.trim().slice(0, 1200) : undefined
+          if (!text) {
+            current.mafiaYieldedObservations ??= {}
+            current.mafiaYieldedObservations[seatId] = observation.observationVersion
+            current.mafiaNextAgentAt = now()
+            return undefined
+          }
+          if (current.mafiaYieldedObservations) delete current.mafiaYieldedObservations[seatId]
+          const utteranceId = randomUUID()
+          const voice = options.voiceAvailable && current.voiceEnabled && current.budget.mode === 'enhanced'
+          if (voice) {
+            current.pendingSpeeches ??= {}
+            current.pendingSpeeches[utteranceId] = { gameId: game.id, phaseId: game.phaseId, round: game.round, seatId, text, createdAt: now(), channel: 'mafia' }
+          } else submitMatchSpeech(game, seatId, text, now(), true)
+          current.mafiaFloor = { status: voice ? 'preparing' : 'speaking', speakerId: seatId, utteranceId, ...(!voice ? { caption: text } : {}) }
+          current.mafiaSpeechCounts ??= {}
+          current.mafiaSpeechCounts[seatId] = (current.mafiaSpeechCounts[seatId] ?? 0) + 1
+          current.mafiaLastAgentSeatId = seatId
+          current.mafiaNextAgentAt = now() + (voice ? 25_000 : 5000)
+          return { code: current.code, roomId: current.id, gameId: game.id, phaseId: game.phaseId, utteranceId, seatId, text, voiceId: actor.voiceId, channel: 'mafia' as const } satisfies RoomSpeech
+        }
         if (speaking) {
           if (current.humanSpeakingIds.length || now() - current.lastHumanSpeechAt < 400 || game.phase !== 'discussion') return undefined
           const text = decision.action.type === 'speak' ? decision.speechIntent?.text.trim().slice(0, 1200) : undefined
@@ -449,7 +511,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
           const voice = options.voiceAvailable && current.voiceEnabled && current.budget.mode === 'enhanced'
           if (voice) {
             current.pendingSpeeches ??= {}
-            current.pendingSpeeches[utteranceId] = { gameId: game.id, phaseId: game.phaseId, round: game.round, seatId, text, createdAt: now() }
+            current.pendingSpeeches[utteranceId] = { gameId: game.id, phaseId: game.phaseId, round: game.round, seatId, text, createdAt: now(), channel: 'public' }
           } else submitMatchSpeech(game, seatId, text, now())
           current.floor = { status: voice ? 'preparing' : 'speaking', speakerId: seatId, utteranceId, ...(!voice ? { caption: text } : {}) }
           current.speechCounts[seatId] = (current.speechCounts[seatId] ?? 0) + 1; current.lastAgentSeatId = seatId
@@ -466,7 +528,9 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         return undefined
       })
       if (!result) return
-      if (speaking || result.room.game?.phase === 'vote') broadcast(result.room)
+      if (mafiaSpeech) {
+        if (result.value) broadcastMafia(result.room)
+      } else if (speaking || result.room.game?.phase === 'vote') broadcast(result.room)
       if (result.value && options.voiceAvailable && result.room.voiceEnabled && result.room.budget.mode === 'enhanced') {
         try { await options.onSpeech?.(result.value) } catch (error) { report(error); await degradeRoom(room.code, observation.gameId, 'Voice is unavailable — continuing with free text bots.') }
       }
@@ -477,10 +541,13 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     const lease = await store.lease(before.code, owner, now(), 15_000)
     if (!lease) return
     let cancelledUtterance: string | undefined
+    let cancelledMafiaUtterance: string | undefined
+    let mafiaChanged = false
     const result = await store.transaction(before.code, room => {
       if (room.closed || room.expiresAt <= now()) { room.closed = true; return }
       if (before.coordinatorEpoch !== lease.epoch) {
         room.coordinatorEpoch = lease.epoch; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 1000
+        clearMafiaVoiceState(room)
         const budget = new GameBudget(room.budgetState); budget.recoverInFlight(); room.budgetState = budget.snapshot(); room.budget = publicBudget(budget, room.budget)
         room.revision += 1
       }
@@ -490,6 +557,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       }
       if (shouldClearRoom(room, now(), emptyRoomGraceMs)) {
         cancelledUtterance = room.floor.utteranceId
+        cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
         room.closed = true
         return
       }
@@ -501,7 +569,8 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         if (graceDeadline !== undefined) room.expiresAt = Math.min(room.expiresAt, graceDeadline)
         if (room.game && !room.suspendedAt) {
           room.suspendedAt = now(); room.remainingMs = Math.max(0, (room.game.deadline ?? now()) - now())
-          cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.revision += 1
+          cancelledUtterance = room.floor.utteranceId; cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
+          room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; clearMafiaVoiceState(room); room.revision += 1
         }
         return
       }
@@ -511,27 +580,70 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       const earlyAdvanceDelayMs = game.phase === 'night' ? 1500 : 3000
       if ((game.deadline !== null && now() >= game.deadline) || (canAdvanceEarly(game) && now() - game.phaseStartedAt >= earlyAdvanceDelayMs)) {
         cancelledUtterance = room.floor.utteranceId
-        advanceMatch(game, now()); room.publicBudget = { ...room.budget }; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 800; room.speechCounts = {}; room.yieldedObservations = {}; room.revision += 1
+        cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
+        advanceMatch(game, now()); room.publicBudget = { ...room.budget }; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; clearMafiaVoiceState(room)
+        if (game.phase === 'night') room.mafiaNextAgentAt = now() + 2500
+        room.nextAgentAt = now() + 800; room.speechCounts = {}; room.yieldedObservations = {}; room.revision += 1
         cancelWork(room.code)
       }
       if (room.floor.status !== 'idle' && now() >= room.nextAgentAt) { cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' }; room.revision += 1 }
+      if ((room.mafiaFloor?.status ?? 'idle') !== 'idle' && now() >= (room.mafiaNextAgentAt ?? 0)) {
+        cancelledMafiaUtterance = room.mafiaFloor?.utteranceId
+        room.mafiaFloor = { status: 'idle' }
+        mafiaChanged = true
+      }
       const authorized = new Set(game.players.filter(player => player.alive && player.isHuman && present.some(member => member.id === player.id && !member.proxy)).map(player => player.id))
       room.humanSpeakingIds = room.humanSpeakingIds.filter(id => authorized.has(id))
       for (const id of Object.keys(room.humanCaptions ?? {})) if (!authorized.has(id)) delete room.humanCaptions![id]
+      const authorizedMafia = game.phase === 'night'
+        ? new Set(game.players.filter(player => player.alive && player.isHuman && player.role === 'mafia' && present.some(member => member.id === player.id && !member.proxy)).map(player => player.id))
+        : new Set<string>()
+      if (room.mafiaHumanSpeakingIds?.length) {
+        const filtered = room.mafiaHumanSpeakingIds.filter(id => authorizedMafia.has(id))
+        if (filtered.length !== room.mafiaHumanSpeakingIds.length) { room.mafiaHumanSpeakingIds = filtered; mafiaChanged = true }
+      }
+      for (const id of Object.keys(room.mafiaHumanCaptions ?? {})) {
+        if (!authorizedMafia.has(id)) { delete room.mafiaHumanCaptions![id]; mafiaChanged = true }
+      }
     })
     if (!result) return
     const room = result.room
     if (room.closed) { cleanupClosedRoom(room.code, room); return }
     schedulePurge(room.expiresAt)
-    if (cancelledUtterance || (!before.suspendedAt && room.suspendedAt)) { cancelSpeech(room.code, cancelledUtterance); if (room.suspendedAt) cancelWork(room.code) }
+    const becameSuspended = !before.suspendedAt && Boolean(room.suspendedAt)
+    if (cancelledUtterance || becameSuspended) { cancelSpeech(room.code, cancelledUtterance, becameSuspended ? undefined : 'public'); if (becameSuspended) cancelWork(room.code) }
+    if (cancelledMafiaUtterance && !becameSuspended) cancelSpeech(room.code, cancelledMafiaUtterance, 'mafia')
     if (room.revision !== before.revision) broadcast(room)
+    else if (mafiaChanged) broadcastMafia(room)
     if (!room.game || room.suspendedAt || room.game.phase === 'game-over') return
     const actors = room.game.players.filter(player => player.alive && (!player.isHuman || room.members.find(member => member.id === player.id)?.proxy))
     if (room.game.phase === 'night' || room.game.phase === 'vote') {
+      const presentMembers = room.members.filter(member => isPresent(member, now()))
+      const livingHumanMafia = room.game.phase === 'night'
+        ? room.game.players.filter(player => player.alive && player.isHuman && player.role === 'mafia' && presentMembers.some(member => member.id === player.id && !member.proxy))
+        : []
+      const mafiaCoordinating = room.game.phase === 'night'
+        && livingHumanMafia.length > 0
+        && livingHumanMafia.some(player => !(player.id in room.game!.nightActions))
+        && (room.game.deadline === null || room.game.deadline - now() > 12_000)
       for (const actor of actors) {
         const type = room.game.phase
         if (type === 'night' && actor.role === 'villager') continue
+        if (type === 'night' && actor.role === 'mafia' && mafiaCoordinating) continue
         if (!(actor.id in (type === 'night' ? room.game.nightActions : room.game.ballots))) void launchAgent(room, actor.id, false, lease.epoch)
+      }
+      if (
+        mafiaCoordinating
+        && !(room.mafiaHumanSpeakingIds?.length)
+        && (room.mafiaFloor?.status ?? 'idle') === 'idle'
+        && now() >= (room.mafiaNextAgentAt ?? 0)
+        && now() - (room.mafiaLastHumanSpeechAt ?? 0) >= 400
+      ) {
+        const mafiaActors = actors.filter(actor => actor.role === 'mafia')
+        const ordered = mafiaActors
+          .filter(actor => room.mafiaYieldedObservations?.[actor.id] !== projectAgentObservation(room, actor.id, now(), { channel: 'mafia' }).observationVersion)
+          .sort((a, b) => (room.mafiaSpeechCounts?.[a.id] ?? 0) - (room.mafiaSpeechCounts?.[b.id] ?? 0) || a.id.localeCompare(b.id))
+        if (ordered[0]) void launchAgent(room, ordered[0].id, true, lease.epoch, 'mafia')
       }
     } else if (room.game.phase === 'discussion' && !room.humanSpeakingIds.length && room.floor.status === 'idle' && now() >= room.nextAgentAt && now() - room.lastHumanSpeechAt >= 400) {
       const lastHuman = [...room.game.events].reverse().find(event => event.audience === 'public' && event.speakerId && room.game!.players.some(player => player.id === event.speakerId && player.isHuman))
@@ -568,12 +680,66 @@ export function createRoomService(options: RoomServiceOptions = {}) {
   function start() { if (!timer && !closed) { timer = setInterval(() => void tick(), 250); timer.unref?.() } }
 
   async function handleVoiceEvent(event: VoiceEvent) {
+    const channel: VoiceChannel = event.channel === 'mafia' ? 'mafia' : 'public'
     const result = await store.transaction(normalizeCode(event.code), room => {
       const game = room.game
       if (!game || game.id !== event.gameId) return false
+      if (channel === 'mafia') {
+        if (event.type === 'playback-ended') {
+          const speech = event.utteranceId ? room.pendingSpeeches?.[event.utteranceId] : undefined
+          if (!speech || speech.channel !== 'mafia' || speech.phaseId !== event.phaseId) return false
+          const confirmed = event.text?.trim() ?? ''
+          if (confirmed && !speech.text.startsWith(confirmed)) return false
+          if (confirmed) {
+            const audience = game.players.filter(player => player.alive && player.role === 'mafia').map(player => player.id)
+            if (audience.length) {
+              const line = addMatchEvent(game, confirmed, now(), { speakerId: speech.seatId, kind: 'speech', audience })
+              line.round = speech.round; line.phase = 'night'
+              if (confirmed !== speech.text) line.interrupted = true
+            }
+          }
+          delete room.pendingSpeeches![event.utteranceId!]
+          if (room.mafiaFloor?.utteranceId === event.utteranceId) { room.mafiaFloor = { status: 'idle' }; room.mafiaNextAgentAt = now() + 500 }
+          return true
+        }
+        if (game.phaseId !== event.phaseId || game.phase !== 'night' || room.suspendedAt) return false
+        if (event.type === 'human-speaking' || event.type === 'human-caption' || event.type === 'human-transcript') {
+          const actor = game.players.find(player => player.id === event.seatId)
+          const member = room.members.find(item => item.id === event.seatId)
+          if (!actor?.isHuman || !actor.alive || actor.role !== 'mafia' || !member || member.proxy || !isPresent(member, now()) || !room.voiceEnabled || room.budget.mode !== 'enhanced') return false
+          room.mafiaHumanSpeakingIds ??= []
+          if (event.type === 'human-speaking') {
+            if (event.speaking) { if (!room.mafiaHumanSpeakingIds.includes(actor.id)) room.mafiaHumanSpeakingIds.push(actor.id) }
+            else { room.mafiaHumanSpeakingIds = room.mafiaHumanSpeakingIds.filter(id => id !== actor.id); if (room.mafiaHumanCaptions) delete room.mafiaHumanCaptions[actor.id] }
+            room.mafiaLastHumanSpeechAt = now()
+          } else if (event.type === 'human-caption') {
+            if (!room.mafiaHumanSpeakingIds.includes(actor.id)) return false
+            const text = event.text?.trim().slice(0, 1200) ?? ''
+            room.mafiaHumanCaptions ??= {}
+            if (text) room.mafiaHumanCaptions[actor.id] = text
+            else delete room.mafiaHumanCaptions[actor.id]
+          } else {
+            if (!event.text?.trim()) return false
+            submitMatchSpeech(game, actor.id, event.text, now(), true); room.mafiaLastHumanSpeechAt = now()
+            if (room.mafiaHumanCaptions) delete room.mafiaHumanCaptions[actor.id]
+          }
+          if ((room.mafiaFloor?.status ?? 'idle') === 'idle') room.mafiaNextAgentAt = now() + 500
+        } else {
+          if (!event.utteranceId || room.mafiaFloor?.utteranceId !== event.utteranceId) return false
+          if (event.type === 'playback-started') room.mafiaFloor.status = 'speaking'
+          else if (event.type === 'playback-progress') {
+            const pendingSpeech = room.pendingSpeeches?.[event.utteranceId]
+            const text = event.text?.trim() ?? ''
+            if (!pendingSpeech || pendingSpeech.channel !== 'mafia' || pendingSpeech.gameId !== game.id || pendingSpeech.phaseId !== game.phaseId || !text || !pendingSpeech.text.startsWith(text)) return false
+            if (room.mafiaFloor.caption && !text.startsWith(room.mafiaFloor.caption)) return false
+            room.mafiaFloor.caption = text
+          }
+        }
+        return true
+      }
       if (event.type === 'playback-ended') {
         const speech = event.utteranceId ? room.pendingSpeeches?.[event.utteranceId] : undefined
-        if (!speech || speech.phaseId !== event.phaseId) return false
+        if (!speech || (speech.channel ?? 'public') !== 'public' || speech.phaseId !== event.phaseId) return false
         const confirmed = event.text?.trim() ?? ''
         if (confirmed && !speech.text.startsWith(confirmed)) return false
         if (confirmed) {
@@ -613,7 +779,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         else if (event.type === 'playback-progress') {
           const pendingSpeech = room.pendingSpeeches?.[event.utteranceId]
           const text = event.text?.trim() ?? ''
-          if (!pendingSpeech || pendingSpeech.gameId !== game.id || pendingSpeech.phaseId !== game.phaseId || !text || !pendingSpeech.text.startsWith(text)) return false
+          if (!pendingSpeech || (pendingSpeech.channel ?? 'public') !== 'public' || pendingSpeech.gameId !== game.id || pendingSpeech.phaseId !== game.phaseId || !text || !pendingSpeech.text.startsWith(text)) return false
           if (room.floor.caption && !text.startsWith(room.floor.caption)) return false
           room.floor.caption = text
         }
@@ -621,8 +787,13 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       room.revision += 1; return true
     })
     if (result?.value) {
-      if (result.room.floor.status === 'idle' && (event.speaking || event.type === 'human-transcript')) cancelDraft(result.room.code)
-      broadcast(result.room)
+      if (channel === 'mafia') {
+        if ((result.room.mafiaFloor?.status ?? 'idle') === 'idle' && (event.speaking || event.type === 'human-transcript')) cancelDraft(result.room.code, 'mafia')
+        broadcastMafia(result.room)
+      } else {
+        if (result.room.floor.status === 'idle' && (event.speaking || event.type === 'human-transcript')) cancelDraft(result.room.code, 'public')
+        broadcast(result.room)
+      }
     }
     return result?.value ?? false
   }
@@ -631,7 +802,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       if (room.game?.id !== gameId || (expectedCoordinatorEpoch !== undefined && room.coordinatorEpoch !== expectedCoordinatorEpoch)) return false
       if (room.budget.mode === 'text') return false
       room.budget.mode = 'text'; room.budget.reason = reason; addMatchEvent(room.game, reason, now()); room.revision += 1
-      room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 400; return true
+      room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; clearMafiaVoiceState(room); room.nextAgentAt = now() + 400; return true
     })
     if (result?.value) { cancelSpeech(code); cancelWork(code); broadcast(result.room) }
   }
@@ -645,7 +816,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       if (!reservation && purpose !== 'astra' && purpose !== 'routine') {
         degraded = true
         room.budget.mode = 'text'; room.budget.reason = FREE_TEXT_NOTICE
-        addMatchEvent(room.game, FREE_TEXT_NOTICE, now()); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 400; room.revision += 1
+        addMatchEvent(room.game, FREE_TEXT_NOTICE, now()); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; clearMafiaVoiceState(room); room.nextAgentAt = now() + 400; room.revision += 1
       }
       return reservation ? { id: reservation.id } : undefined
     })
@@ -663,7 +834,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       room.budgetState = budget.snapshot(); room.budget = publicBudget(budget, room.budget)
       if (budget.summary().exhausted && room.budget.mode !== 'text') {
         room.budget.mode = 'text'; room.budget.reason = FREE_TEXT_NOTICE; addMatchEvent(room.game, FREE_TEXT_NOTICE, now())
-        room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 400
+        room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; clearMafiaVoiceState(room); room.nextAgentAt = now() + 400
       }
       const visibleChange = room.game.phase !== 'night' || previousMode !== room.budget.mode
       if (visibleChange) room.revision += 1
@@ -738,6 +909,8 @@ export function createRoomService(options: RoomServiceOptions = {}) {
           member.disconnectedAt = now()
           room.humanSpeakingIds = room.humanSpeakingIds.filter(id => id !== member.id)
           if (room.humanCaptions) delete room.humanCaptions[member.id]
+          if (room.mafiaHumanSpeakingIds) room.mafiaHumanSpeakingIds = room.mafiaHumanSpeakingIds.filter(id => id !== member.id)
+          if (room.mafiaHumanCaptions) delete room.mafiaHumanCaptions[member.id]
           room.revision += 1
           if (shouldClearRoom(room, now(), emptyRoomGraceMs)) {
             cancelledUtterance = room.floor.utteranceId
@@ -755,6 +928,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
               room.floor = { status: 'idle' }
               room.humanSpeakingIds = []
               room.humanCaptions = {}
+              clearMafiaVoiceState(room)
             }
           }
         }).then(result => {

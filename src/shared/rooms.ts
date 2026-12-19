@@ -3,6 +3,7 @@ import type { GamePhase, PersonalityProfile, PlayerCount, Role, Winner } from '.
 /** Wire types intentionally contain no complete player or game state. */
 export type RoomPhase = 'lobby' | GamePhase
 export type ConnectionState = 'offline' | 'connecting' | 'connected' | 'reconnecting'
+export type VoiceChannel = 'public' | 'mafia'
 export interface PublicSeat {
   id: string
   name: string
@@ -82,6 +83,10 @@ export interface SelfView {
   submitted: boolean
   roleAcknowledged: boolean
   mafiaMessages: PublicEvent[]
+  /** Populated only for living Mafia during night; omitted from non-Mafia snapshots. */
+  mafiaFloor?: FloorState
+  mafiaSpeakingIds?: string[]
+  mafiaCaptions?: { seatId: string; text: string }[]
   capabilities: {
     ready: boolean
     start: boolean
@@ -156,6 +161,7 @@ export interface AudioUiState {
   available: boolean
   connected: boolean
   connecting: boolean
+  channel?: VoiceChannel
   micEnabled: boolean
   playbackEnabled: boolean
   pushToTalk: boolean

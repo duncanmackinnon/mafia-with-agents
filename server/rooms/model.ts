@@ -1,5 +1,5 @@
 import type { MultiplayerMatch } from '../../src/domain/multiplayerEngine.js'
-import type { BudgetView, FloorState } from '../../src/shared/rooms.js'
+import type { BudgetView, FloorState, VoiceChannel } from '../../src/shared/rooms.js'
 import type { BudgetState } from '../agents/budget.js'
 
 export interface RoomMember {
@@ -31,9 +31,17 @@ export interface StoredRoom {
   members: RoomMember[]
   game: MultiplayerMatch | null
   floor: FloorState
-  pendingSpeeches?: Record<string, { gameId: string; phaseId: string; round: number; seatId: string; text: string; createdAt: number }>
+  pendingSpeeches?: Record<string, { gameId: string; phaseId: string; round: number; seatId: string; text: string; createdAt: number; channel?: VoiceChannel }>
   humanSpeakingIds: string[]
   humanCaptions?: Record<string, string>
+  mafiaFloor?: FloorState
+  mafiaHumanSpeakingIds?: string[]
+  mafiaHumanCaptions?: Record<string, string>
+  mafiaNextAgentAt?: number
+  mafiaLastHumanSpeechAt?: number
+  mafiaLastAgentSeatId?: string
+  mafiaSpeechCounts?: Record<string, number>
+  mafiaYieldedObservations?: Record<string, number>
   suspendedAt?: number
   remainingMs?: number
   closed?: boolean

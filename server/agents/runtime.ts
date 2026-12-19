@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type { AgentDecision, AgentObservation, PublicSpeechIntent } from '../../src/shared/rooms.js'
 import { GameBudget, localCostLedger, type BudgetState, type CostLedger, type BudgetPurpose, FREE_TEXT_NOTICE } from './budget.js'
 import { updateSeatMemory, type SeatMemory } from './memory.js'
-import { decisionEnvelope, deterministicDecision, meaningfulDiscussionEvents, validateDecision, validateSpeechIntent } from './policy.js'
+import { decisionEnvelope, deterministicDecision, isPrivateMafiaSpeech, meaningfulDiscussionEvents, validateDecision, validateSpeechIntent } from './policy.js'
 import { buildDecisionInput, buildPublicSpeechInput, DECISION_INSTRUCTIONS, DECISION_SCHEMA, SPEECH_INSTRUCTIONS, validatePublicWording } from './prompts.js'
 import { linkedController, sharedProviderPool, StaleAgentWorkError, WorkPool } from './scheduler.js'
 import { inputTokenUpperBound, ProviderGenerationError, reservationCostMicros, usageCostMicros, type GenerationRequest, type LanguageModelProvider } from '../providers/openai.js'
@@ -143,8 +143,11 @@ export class AgentRuntime {
     if (!this.options.provider || this.budgetTextGames.has(observation.gameId) || baseline.action.type === 'pass') return baseline
     const discussion = baseline.action.type === 'speak'
     if (discussion) {
-      const evidence = meaningfulDiscussionEvents(observation).at(-1)
-      const planKey = `${observation.phaseId}:${evidence?.id ?? 'opening'}`
+      const mafiaNight = isPrivateMafiaSpeech(observation)
+      const evidence = mafiaNight
+        ? observation.ownKnowledge.mafiaMessages.filter((event) => event.phase === 'night' && event.round === observation.round && event.speakerId !== observation.seatId).at(-1)
+        : meaningfulDiscussionEvents(observation).at(-1)
+      const planKey = `${observation.phaseId}:${mafiaNight ? 'mafia:' : ''}${evidence?.id ?? 'opening'}`
       if (this.discussionPlans.get(key) === planKey) return baseline
       this.discussionPlans.set(key, planKey)
       await this.persist()
@@ -261,8 +264,8 @@ export class AgentRuntime {
     let intent = baseline
     let source = approved.source
     try {
-      // Keep vetted claims and model-written lines intact for voice playback.
-      if (approved.source !== 'model' && this.options.provider && !this.budgetTextGames.has(observation.gameId)
+      // Keep vetted claims, private Mafia lines, and model-written lines intact for voice playback.
+      if (!isPrivateMafiaSpeech(observation) && approved.source !== 'model' && this.options.provider && !this.budgetTextGames.has(observation.gameId)
         && (!baseline.claimKind || baseline.claimKind === 'question')) {
         const request: GenerationRequest = {
           model: 'gpt-5.6-luna', effort: 'none', instructions: SPEECH_INSTRUCTIONS,

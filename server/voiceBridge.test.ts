@@ -45,7 +45,10 @@ async function fixture(options: Partial<VoiceBridgeOptions> = {}, connect = true
     await until(() => messages.some((message) => message.type === 'ready'))
   }
   const send = (message: Message) => peer!.send(JSON.stringify({ code: 'ROOM', gameId: 'game', phaseId: 'discussion-1', ...message }))
-  const join = (code = 'ROOM') => fetch(`${base}/api/rooms/${code}/voice-token`, { method: 'POST' })
+  const join = (code = 'ROOM', body?: Record<string, unknown>) => fetch(`${base}/api/rooms/${code}/voice-token`, {
+    method: 'POST',
+    ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+  })
   const speech: SpeechDispatch = { code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'discussion-1', utteranceId: 'speech-1', seatId: 'bot', text: 'I want evidence.', voiceId: 'testvoice' }
   return { bridge, host, client, peer, messages, send, join, speech, snapshot }
 }
@@ -212,5 +215,58 @@ describe('shared voice bridge with local sockets and no provider calls', () => {
     pending.resolve({ reservationId: 'too-late' })
     await until(() => host.settleVoiceCost.mock.calls.some((call) => (call as unknown[])[2] === 'too-late'))
     expect(host.settleVoiceCost).toHaveBeenCalledWith('ROOM', 'game', 'too-late', 0)
+  })
+  it('isolates the private Mafia night audio channel, blocks non-Mafia tokens, and closes Mafia media at dawn', async () => {
+    const { join, host, bridge, client, messages, send, snapshot } = await fixture()
+    await join()
+    await until(() => messages.some((message) => message.type === 'room.start' && message.channel === 'public'))
+
+    // Non-night / non-Mafia requests for the Mafia channel are rejected with 403 and spend nothing.
+    const reservesBefore = host.reserveVoiceCost.mock.calls.length
+    expect((await join('ROOM', { channel: 'mafia' })).status).toBe(403)
+    expect(host.reserveVoiceCost).toHaveBeenCalledTimes(reservesBefore)
+
+    // Enter night with Alice as living Mafia and Bob as living Town.
+    snapshot.room.phase = 'night'
+    snapshot.room.phaseId = 'game:3'
+    snapshot.self = {
+      seatId: 'alice', role: 'mafia', teammates: [{ id: 'bot-mafia', name: 'Mara' }], investigations: [],
+      legalTargetIds: ['bob'], submitted: false, roleAcknowledged: true, mafiaMessages: [],
+      capabilities: { ready: false, start: false, acknowledge: false, speak: false, vote: false, night: true, mafiaChat: true, rematch: false },
+    }
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:3', publishSeatIds: [], mafiaPublishSeatIds: ['alice'] })
+    await until(() => messages.some((message) => message.type === 'room.start' && message.channel === 'mafia'))
+    const mafiaStart = messages.find((message) => message.type === 'room.start' && message.channel === 'mafia')!
+    expect(mafiaStart.roomName).toBe('mafia-room-game-mafia-game_3')
+    expect(mafiaStart.allowedSeatIds).toEqual(['alice'])
+
+    const mafiaJoin = await join('ROOM', { channel: 'mafia' })
+    expect(mafiaJoin.status).toBe(200)
+    const mafiaPayload = await mafiaJoin.json() as { token: string; channel: string }
+    expect(mafiaPayload.channel).toBe('mafia')
+    const mafiaJwt = JSON.parse(Buffer.from(mafiaPayload.token.split('.')[1], 'base64url').toString())
+    expect(mafiaJwt.video.room).toBe('mafia-room-game-mafia-game_3')
+    expect(mafiaJwt.video.canPublish).toBe(false)
+
+    // Worker STT and human transcript events on Mafia channel are accepted for Alice and rejected for Bob.
+    send({ type: 'reserve', channel: 'mafia', phaseId: 'game:3', seatId: 'bob', requestId: 'bob-mafia', seconds: 10 })
+    send({ type: 'reserve', channel: 'mafia', phaseId: 'game:3', seatId: 'alice', requestId: 'alice-mafia', seconds: 10 })
+    await until(() => messages.some((message) => message.requestId === 'alice-mafia'))
+    expect(messages.find((message) => message.requestId === 'bob-mafia')?.reservation).toBeNull()
+    expect(messages.find((message) => message.requestId === 'alice-mafia')?.reservation).toBeTruthy()
+
+    send({ type: 'event', channel: 'mafia', phaseId: 'game:3', event: { code: 'ROOM', channel: 'mafia', gameId: 'game', phaseId: 'game:3', type: 'human-transcript', seatId: 'alice', text: 'Let us target Bob.' } })
+    await until(() => host.handleVoiceEvent.mock.calls.some((call) => (call as unknown as [Record<string, unknown>])[0].channel === 'mafia'))
+    expect(host.handleVoiceEvent).toHaveBeenCalledWith(expect.objectContaining({ channel: 'mafia', seatId: 'alice', text: 'Let us target Bob.' }))
+
+    // Agent speech on the Mafia channel routes to the Mafia LiveKit worker channel.
+    await bridge.onSpeech({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:3', utteranceId: 'mafia-line-1', seatId: 'bot-mafia', text: 'Bob works for me.', voiceId: 'testvoice', channel: 'mafia' })
+    await until(() => messages.some((message) => message.type === 'speak' && message.channel === 'mafia'))
+
+    // Transition to dawn closes and deletes only the private Mafia room while keeping the public room alive.
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:4', publishSeatIds: [], mafiaPublishSeatIds: [] })
+    await until(() => messages.some((message) => message.type === 'room.stop' && message.channel === 'mafia'))
+    expect(client.deleteRoom).toHaveBeenCalledWith('mafia-room-game-mafia-game_3')
+    expect(client.deleteRoom).not.toHaveBeenCalledWith('mafia-room-game')
   })
 })

@@ -372,4 +372,34 @@ describe('Mafia room experience', () => {
     rerender(<RoomExperience {...props(guestOpening)} />)
     expect(screen.queryByRole('button', { name: 'Begin Night 1' })).toBeNull()
   })
+
+  it('shows private Mafia night audio controls, live captions, and speaker badges only to living Mafia during night', () => {
+    const mafiaNight = fixture('night')
+    mafiaNight.self.role = 'mafia'
+    mafiaNight.self.teammates = [{ id: 'bob', name: 'Bob' }]
+    mafiaNight.self.capabilities.mafiaChat = true
+    mafiaNight.self.mafiaSpeakingIds = ['bob']
+    mafiaNight.self.mafiaCaptions = [{ seatId: 'bob', text: 'Let us target Mara tonight.' }]
+    mafiaNight.self.mafiaMessages = [{
+      id: 'm-1', sequence: 1, round: 1, phase: 'night', speakerId: 'bob', speaker: 'Bob',
+      text: 'Quiet night.', kind: 'speech', createdAt: Date.now(),
+    }]
+    const mafiaProps = props(mafiaNight)
+    mafiaProps.audio.channel = 'mafia'
+    mafiaProps.audio.micEnabled = true
+
+    const { rerender } = render(<RoomExperience {...mafiaProps} />)
+    expect(screen.getByText('Private · Mafia only')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Mute Mafia microphone' })).toBeTruthy()
+    expect(screen.getByRole('region', { name: 'Live Mafia captions' }).textContent).toContain('Let us target Mara tonight.')
+    expect(screen.getByText('Quiet night.')).toBeTruthy()
+
+    const townNight = fixture('night')
+    townNight.self.role = 'villager'
+    townNight.self.capabilities.mafiaChat = false
+    rerender(<RoomExperience {...props(townNight)} />)
+    expect(screen.queryByText('Private · Mafia only')).toBeNull()
+    expect(screen.queryByRole('button', { name: /Mafia microphone/i })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Live Mafia captions' })).toBeNull()
+  })
 })

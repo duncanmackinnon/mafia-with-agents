@@ -9,9 +9,9 @@ import { withMediaRoomLock } from './mediaLock.js'
 
 const servers: Server[] = []
 afterEach(async () => { for (const server of servers.splice(0)) await new Promise<void>((resolve) => server.close(() => resolve())) })
-async function fixture(phase = 'discussion') {
+async function fixture(phase = 'discussion', phaseId = 'phase-1') {
   const client = { removeParticipant: vi.fn().mockResolvedValue(undefined), updateParticipant: vi.fn().mockResolvedValue(undefined), deleteRoom: vi.fn().mockResolvedValue(undefined) }
-  const room = { id: 'r', voiceEnabled: true, budget: { mode: 'enhanced' }, members: [{ id: 'alice', lastSeenAt: Date.now() }], game: { id: 'g', phase, players: [{ id: 'alice', alive: true, role: 'mafia' }] } } as unknown as StoredRoom
+  const room = { id: 'r', voiceEnabled: true, budget: { mode: 'enhanced' }, members: [{ id: 'alice', lastSeenAt: Date.now() }, { id: 'bob', lastSeenAt: Date.now() }], game: { id: 'g', phase, phaseId, players: [{ id: 'alice', alive: true, role: 'mafia' }, { id: 'bob', alive: true, role: 'villager' }] } } as unknown as StoredRoom
   const list = vi.fn().mockResolvedValue([room])
   const app = express()
   app.use('/api/voice', createVoicePermissions({ list } as unknown as RoomStore, { apiKey: 'key', apiSecret: 'test_secret_at_least_thirty_two_chars', client: client as unknown as RoomServiceClient }))
@@ -19,8 +19,8 @@ async function fixture(phase = 'discussion') {
   const server = createServer(app); servers.push(server)
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-  const post = async (identity = 'alice', event = 'participant_joined', sign = true) => {
-    const body = JSON.stringify({ event, id: 'event-1', room: { name: 'mafia-r-g' }, participant: { identity } })
+  const post = async (identity = 'alice', event = 'participant_joined', sign = true, roomName = 'mafia-r-g') => {
+    const body = JSON.stringify({ event, id: 'event-1', room: { name: roomName }, participant: { identity } })
     const token = new AccessToken('key', 'test_secret_at_least_thirty_two_chars')
     token.sha256 = createHash('sha256').update(body).digest('base64')
     return fetch(base + '/api/voice/livekit-webhook', { method: 'POST', headers: { 'Content-Type': 'application/webhook+json', ...(sign ? { Authorization: await token.toJwt() } : {}) }, body })
@@ -73,5 +73,26 @@ describe('media permissions follow current game authority', () => {
     f.room.game!.phase = 'night'; unlock(); await prior
     expect((await incoming).status).toBe(204)
     expect(f.client.updateParticipant.mock.calls[0][2].permission.canPublish).toBe(false)
+  })
+  it('admits only living Mafia humans and the worker to the private night Mafia channel', async () => {
+    const f = await fixture('night', 'g:3')
+    const mafiaRoom = 'mafia-r-g-mafia-g_3'
+    expect((await f.post('alice', 'participant_joined', true, mafiaRoom)).status).toBe(204)
+    expect(f.client.updateParticipant).toHaveBeenCalledWith(mafiaRoom, 'alice', { permission: { canPublish: true, canSubscribe: true, canPublishData: false, canUpdateMetadata: false, canPublishSources: [2] } })
+    expect((await f.post('ai-g', 'participant_joined', true, mafiaRoom)).status).toBe(204)
+    expect(f.client.updateParticipant).toHaveBeenLastCalledWith(mafiaRoom, 'ai-g', { permission: { canPublish: true, canSubscribe: true, canPublishData: false, canUpdateMetadata: false, canPublishSources: [2] } })
+
+    expect((await f.post('bob', 'participant_joined', true, mafiaRoom)).status).toBe(204)
+    expect(f.client.removeParticipant).toHaveBeenCalledWith(mafiaRoom, 'bob', { revokeTokenTs: expect.any(BigInt) })
+
+    f.room.game!.players[0].alive = false
+    expect((await f.post('alice', 'participant_joined', true, mafiaRoom)).status).toBe(204)
+    expect(f.client.removeParticipant).toHaveBeenLastCalledWith(mafiaRoom, 'alice', { revokeTokenTs: expect.any(BigInt) })
+
+    f.room.game!.players[0].alive = true
+    f.room.game!.phase = 'dawn'
+    f.room.game!.phaseId = 'g:4'
+    expect((await f.post('alice', 'participant_joined', true, mafiaRoom)).status).toBe(204)
+    expect(f.client.removeParticipant).toHaveBeenLastCalledWith(mafiaRoom, 'alice', { revokeTokenTs: expect.any(BigInt) })
   })
 })

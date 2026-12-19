@@ -820,4 +820,85 @@ describe('private room service', () => {
     expect(f.now()).toBeLessThan(started.game!.phaseStartedAt + 45_000)
     expect(f.errors).toEqual([])
   })
+  it('runs a private Mafia night audio channel with zero leaks to Town and coordinates AI Mafia partner speech and target', async () => {
+    const mediaUpdates: { phaseId: string; publishSeatIds: string[]; mafiaPublishSeatIds?: string[]; stopped: boolean }[] = []
+    const speeches: RoomSpeech[] = []
+    const f = await fixture({
+      voiceAvailable: true,
+      onMediaPermissions: (event) => { mediaUpdates.push({ phaseId: event.phaseId, publishSeatIds: event.publishSeatIds, mafiaPublishSeatIds: event.mafiaPublishSeatIds, stopped: event.stopped }) },
+      onSpeech: (speech) => { speeches.push(speech) },
+    })
+    const bob = await f.join()
+    const started = await f.begin([f.first, bob])
+    await f.store.transaction(started.code, room => {
+      // Alice (human) and seat 2 (AI) are Mafia; Bob (human) is Villager.
+      const roles = ['mafia', 'villager', 'mafia', 'sheriff', 'doctor', 'villager'] as const
+      room.game!.players.forEach((player, index) => { player.role = roles[index] })
+      room.game!.round = 1
+      room.game!.phase = 'night'
+      room.game!.phaseId = 'night-1'
+      room.game!.phaseStartedAt = f.now()
+      room.game!.deadline = f.now() + 45_000
+      room.game!.nightActions = {}
+      room.mafiaNextAgentAt = f.now() + 500
+    })
+    await f.service.tick(); await flush()
+    await f.refresh(f.first); await f.refresh(bob)
+    expect(mediaUpdates.at(-1)).toMatchObject({
+      phaseId: 'night-1',
+      publishSeatIds: [],
+      mafiaPublishSeatIds: [f.first.snapshot.self.seatId],
+      stopped: false,
+    })
+
+    const stableSnapshot = (snapshot: RoomSnapshot) => JSON.stringify({ ...snapshot, room: { ...snapshot.room, serverTime: 0 } })
+    const bobBefore = stableSnapshot(bob.snapshot)
+    const sheriffTarget = started.game!.players[3]
+
+    // Non-Mafia cannot emit events on the Mafia night channel.
+    expect(await f.service.handleVoiceEvent({
+      code: started.code, gameId: started.game!.id, phaseId: 'night-1', channel: 'mafia',
+      type: 'human-speaking', seatId: bob.snapshot.self.seatId, speaking: true,
+    })).toBe(false)
+
+    // Living human Mafia speaks privately on the Mafia night audio channel.
+    const scope = { code: started.code, gameId: started.game!.id, phaseId: 'night-1', channel: 'mafia' as const, seatId: f.first.snapshot.self.seatId }
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-speaking', speaking: true })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-caption', text: 'MAFIA_PRIVATE_CAPTION_SENTINEL' })).toBe(true)
+    await f.refresh(f.first); await f.refresh(bob)
+    expect(f.first.snapshot.self.mafiaSpeakingIds).toEqual([f.first.snapshot.self.seatId])
+    expect(f.first.snapshot.self.mafiaCaptions).toEqual([{ seatId: f.first.snapshot.self.seatId, text: 'MAFIA_PRIVATE_CAPTION_SENTINEL' }])
+    expect(stableSnapshot(bob.snapshot)).toBe(bobBefore)
+    expect(JSON.stringify(bob.snapshot)).not.toContain('MAFIA_PRIVATE_CAPTION_SENTINEL')
+
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-transcript', text: `Let us target ${sheriffTarget.name} tonight.` })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...scope, type: 'human-speaking', speaking: false })).toBe(true)
+    await f.refresh(f.first); await f.refresh(bob)
+    expect(f.first.snapshot.self.mafiaMessages.at(-1)?.text).toBe(`Let us target ${sheriffTarget.name} tonight.`)
+    expect(stableSnapshot(bob.snapshot)).toBe(bobBefore)
+    expect(JSON.stringify(bob.snapshot)).not.toContain(sheriffTarget.name + ' tonight')
+
+    // AI Mafia partner replies privately over the Mafia voice channel and follows the human's target.
+    f.setTime(f.now() + 1000)
+    await f.service.tick(); await flush()
+    expect(speeches).toHaveLength(1)
+    expect(speeches[0].channel).toBe('mafia')
+    expect(speeches[0].text).toContain(sheriffTarget.name)
+    expect(await f.service.handleVoiceEvent({ ...speeches[0], type: 'playback-started' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...speeches[0], type: 'playback-ended', text: speeches[0].text })).toBe(true)
+    await f.refresh(f.first); await f.refresh(bob)
+    expect(f.first.snapshot.self.mafiaMessages.at(-1)?.text).toBe(speeches[0].text)
+    expect(stableSnapshot(bob.snapshot)).toBe(bobBefore)
+
+    // Once Alice locks in her night nomination, AI Mafia partner submits the coordinated target and night advances to dawn.
+    expect((await f.command(f.first, { type: 'night', payload: { targetId: sheriffTarget.id } })).status).toBe(200)
+    f.setTime(f.now() + 2000)
+    await f.service.tick(); await flush()
+    await f.service.tick(); await flush()
+    const after = (await f.store.read(started.code))!
+    expect(after.game!.nightActions[started.game!.players[2].id]).toBe(sheriffTarget.id)
+    expect(after.game!.phase).toBe('dawn')
+    expect(mediaUpdates.at(-1)?.mafiaPublishSeatIds).toEqual([])
+    expect(f.errors).toEqual([])
+  })
 })

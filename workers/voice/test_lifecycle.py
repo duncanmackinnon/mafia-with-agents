@@ -138,10 +138,14 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_playback_captions_contain_only_the_aligned_played_prefix(self):
         class Audio(ProviderSocket):
-            def __aiter__(self):
-                async def events():
-                    yield json.dumps({'context_id': 'speech', 'audio': base64.b64encode(bytes(960)).decode(), 'alignment': {'chars': ['I', ' ', 'w'], 'charStartTimesMs': [0, 1000, 2000], 'charDurationsMs': [1, 1, 1]}})
-                return events()
+            def __init__(self):
+                super().__init__()
+                self.frames = iter([
+                    json.dumps({'context_id': 'speech', 'audio': base64.b64encode(bytes(960)).decode(), 'alignment': {'chars': ['I', ' ', 'w'], 'charStartTimesMs': [0, 1000, 2000], 'charDurationsMs': [1, 1, 1]}}),
+                    json.dumps({'isFinal': True}),
+                ])
+            async def recv(self):
+                return next(self.frames)
         self.source.queued_duration = 0
         self.source.capture_frame = AsyncMock()
         self.source.wait_for_playout = AsyncMock()
@@ -153,7 +157,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         progress = [event for event in events if event['type'] == 'playback-progress']
         self.assertEqual(len(progress), 1)
         self.assertEqual(progress[0]['text'], 'I')
-        self.assertEqual(events[-1]['text'], 'I')
+        self.assertEqual(events[-1]['text'], 'I want evidence.')
 
     async def test_media_lease_expiry_closes_all_resources(self):
         self.room.set_lease(time.time() * 1000 + 1)
@@ -175,3 +179,28 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         controller = main.Controller(socket)
         await controller.run()
         self.assertTrue(json.loads(socket.send.await_args.args[0])['undispatched'])
+
+    async def test_controller_isolates_public_and_mafia_channels_for_the_same_room(self):
+        lease = time.time() * 1000 + 60000
+        messages = [
+            json.dumps({'type': 'room.start', 'code': 'ROOM', 'channel': 'public', 'gameId': 'game', 'phaseId': 'night-1', 'roomName': 'mafia-r-g', 'url': 'wss://example.invalid', 'token': 'tok-pub', 'allowedSeatIds': [], 'leaseUntil': lease}),
+            json.dumps({'type': 'room.start', 'code': 'ROOM', 'channel': 'mafia', 'gameId': 'game', 'phaseId': 'night-1', 'roomName': 'mafia-r-g-mafia-night-1', 'url': 'wss://example.invalid', 'token': 'tok-mafia', 'allowedSeatIds': ['alice'], 'leaseUntil': lease}),
+            json.dumps({'type': 'room.stop', 'code': 'ROOM', 'channel': 'mafia'}),
+        ]
+        class Socket:
+            def __init__(self):
+                self.send = AsyncMock()
+            def __aiter__(self):
+                async def items():
+                    for item in messages:
+                        yield item
+                return items()
+        controller = main.Controller(Socket())
+        self.native_room.connect = AsyncMock()
+        self.native_room.local_participant = SimpleNamespace(publish_track=AsyncMock())
+        with patch.object(main.rtc.LocalAudioTrack, 'create_audio_track', return_value=object()):
+            await controller.run()
+            self.assertIn(('ROOM', 'public'), controller.rooms)
+            self.assertNotIn(('ROOM', 'mafia'), controller.rooms)
+            self.assertEqual(controller.rooms[('ROOM', 'public')].channel, 'public')
+            await controller.close()

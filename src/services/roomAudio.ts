@@ -1,10 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Room as LiveRoom, RemoteTrack } from 'livekit-client'
-import type { AudioUiState, RoomSnapshot } from '../shared/rooms'
+import type { AudioUiState, RoomSnapshot, VoiceChannel } from '../shared/rooms'
 import { isLocalRoomMode, isServerTtsKnownAvailable, probeLocalTtsAvailability } from './localRoomCoordinator'
 import { roomRequest } from './roomClient'
 
-const initialAudio: AudioUiState = { available: false, connected: false, connecting: false, micEnabled: false, playbackEnabled: false, pushToTalk: false, error: '', microphones: [], selectedMicrophoneId: '' }
+const initialAudio: AudioUiState = { available: false, connected: false, connecting: false, channel: 'public', micEnabled: false, playbackEnabled: false, pushToTalk: false, error: '', microphones: [], selectedMicrophoneId: '' }
+
+function desiredChannelFor(snapshot: RoomSnapshot | null): VoiceChannel {
+  return snapshot?.room.phase === 'night' && snapshot.self.capabilities.mafiaChat ? 'mafia' : 'public'
+}
+
+function canSpeakInChannel(snapshot: RoomSnapshot | null, channel: VoiceChannel): boolean {
+  if (!snapshot) return false
+  return channel === 'mafia' ? Boolean(snapshot.self.capabilities.mafiaChat) : Boolean(snapshot.self.capabilities.speak)
+}
+
+function channelSessionKey(snapshot: RoomSnapshot | null): string {
+  if (!snapshot?.room.id || !snapshot.room.gameId) return ''
+  const channel = desiredChannelFor(snapshot)
+  return channel === 'mafia'
+    ? `${snapshot.room.id}:${snapshot.room.gameId}:mafia:${snapshot.room.phaseId}`
+    : `${snapshot.room.id}:${snapshot.room.gameId}:public`
+}
+
 export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true) {
   const [audio, setAudio] = useState<AudioUiState>(initialAudio)
   const session = useRef<LiveRoom | null>(null)
@@ -18,7 +36,11 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
   const generation = useRef(0)
   const desiredMicrophone = useRef(false)
   const playbackWanted = useRef(false)
-  const autoJoinedGame = useRef('')
+  const activeChannel = useRef<VoiceChannel>('public')
+  const connectedChannelKey = useRef('')
+  const attemptedChannelKey = useRef('')
+  const hadSessionForGame = useRef(false)
+  const userDisconnected = useRef(false)
   const connectingPromise = useRef<Promise<void> | null>(null)
   const roomConnectedRef = useRef(roomConnected)
   const micQueue = useRef(Promise.resolve())
@@ -28,9 +50,15 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
   const synchronizeMicrophone = useCallback(() => {
     const room = session.current
     const version = generation.current
+    const channel = activeChannel.current
     micQueue.current = micQueue.current.catch(() => undefined).then(async () => {
       if (!room || session.current !== room || version !== generation.current) return
-      const enabled = Boolean(desiredMicrophone.current && roomConnectedRef.current && current.current?.self.capabilities.speak && room.localParticipant.permissions?.canPublish)
+      const enabled = Boolean(
+        desiredMicrophone.current
+        && roomConnectedRef.current
+        && canSpeakInChannel(current.current, channel)
+        && room.localParticipant.permissions?.canPublish,
+      )
       try {
         await room.localParticipant.setMicrophoneEnabled(enabled)
         if (session.current === room && version === generation.current) patch({ micEnabled: enabled, error: '' })
@@ -54,19 +82,31 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       try { window.speechSynthesis.cancel() } catch { /* Ignore speechSynthesis unavailability. */ }
     }
   }, [])
-  const disconnect = useCallback(async () => {
+  const detachSession = useCallback(async (options: { resetPreferences?: boolean } = {}) => {
     generation.current++
     connectingPromise.current = null
-    desiredMicrophone.current = false
-    playbackWanted.current = false
+    connectedChannelKey.current = ''
     lastSpokenUtteranceId.current = undefined
+    if (options.resetPreferences) {
+      desiredMicrophone.current = false
+      playbackWanted.current = false
+    } else if (audioRef.current.pushToTalk) {
+      desiredMicrophone.current = false
+    }
     stopLocalSpeech()
     const room = session.current; session.current = null
     for (const element of elements.current) element.remove()
     elements.current.clear()
-    patch({ connected: false, connecting: false, micEnabled: false, playbackEnabled: false })
+    patch({
+      connected: false, connecting: false, micEnabled: false,
+      ...(options.resetPreferences ? { playbackEnabled: false, channel: 'public' } : {}),
+    })
     await room?.disconnect().catch(() => undefined)
   }, [patch, stopLocalSpeech])
+  const disconnect = useCallback(async () => {
+    userDisconnected.current = true
+    await detachSession({ resetPreferences: true })
+  }, [detachSession])
   useEffect(() => {
     const available = Boolean(
       snapshot?.room.gameId
@@ -75,27 +115,38 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       && snapshot.room.voice.available
       && snapshot.room.budget.mode === 'enhanced',
     )
-    patch({ available }); if (!available) void disconnect()
-  }, [snapshot?.room.gameId, snapshot?.room.phase, snapshot?.room.voice.enabled, snapshot?.room.voice.available, snapshot?.room.budget.mode, disconnect, patch])
-  useEffect(() => { void disconnect(); return () => { void disconnect() } }, [snapshot?.room.id, snapshot?.room.gameId, disconnect])
+    patch({ available }); if (!available) void detachSession({ resetPreferences: true })
+  }, [snapshot?.room.gameId, snapshot?.room.phase, snapshot?.room.voice.enabled, snapshot?.room.voice.available, snapshot?.room.budget.mode, detachSession, patch])
   useEffect(() => {
-    if ((!roomConnected || !snapshot?.self.capabilities.speak) && audioRef.current.pushToTalk) desiredMicrophone.current = false
+    userDisconnected.current = false
+    hadSessionForGame.current = false
+    attemptedChannelKey.current = ''
+    void detachSession({ resetPreferences: true })
+    return () => { void detachSession({ resetPreferences: true }) }
+  }, [snapshot?.room.id, snapshot?.room.gameId, detachSession])
+  useEffect(() => {
+    if ((!roomConnected || !canSpeakInChannel(snapshot, activeChannel.current)) && audioRef.current.pushToTalk) desiredMicrophone.current = false
     void synchronizeMicrophone()
-  }, [snapshot?.self.capabilities.speak, roomConnected, synchronizeMicrophone])
+  }, [snapshot?.self.capabilities.speak, snapshot?.self.capabilities.mafiaChat, roomConnected, synchronizeMicrophone])
+  const isMafiaNightLocal = snapshot?.room.phase === 'night' && Boolean(snapshot.self.capabilities.mafiaChat)
+  const localFloor = isMafiaNightLocal
+    ? snapshot?.self.mafiaFloor
+    : snapshot?.room.phase === 'discussion'
+      ? snapshot.room.floor
+      : undefined
   useEffect(() => {
     if (!isLocalRoomMode() || !audio.connected || !audio.playbackEnabled) return
-    const floor = snapshot?.room.floor
-    if (!floor || snapshot?.room.phase !== 'discussion' || floor.status !== 'speaking' || !floor.caption?.trim()) {
-      if (floor?.status === 'idle') stopLocalSpeech()
+    if (!localFloor || localFloor.status !== 'speaking' || !localFloor.caption?.trim()) {
+      if (localFloor?.status === 'idle' || !localFloor) stopLocalSpeech()
       return
     }
-    const id = floor.utteranceId || `${snapshot.room.phaseId}:${floor.speakerId}:${floor.caption}`
+    const id = localFloor.utteranceId || `${snapshot?.room.phaseId}:${localFloor.speakerId}:${localFloor.caption}`
     if (lastSpokenUtteranceId.current === id) return
     lastSpokenUtteranceId.current = id
     stopLocalSpeech()
 
-    const text = floor.caption.trim()
-    const seatId = floor.speakerId
+    const text = localFloor.caption.trim()
+    const seatId = localFloor.speakerId
     const speakBrowser = () => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window) || !playbackWanted.current) return
       try {
@@ -142,36 +193,60 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       speakBrowser()
     }
     void run()
-  }, [audio.connected, audio.playbackEnabled, snapshot?.room.floor.status, snapshot?.room.floor.utteranceId, snapshot?.room.floor.caption, snapshot?.room.floor.speakerId, snapshot?.room.phase, snapshot?.room.phaseId, stopLocalSpeech])
+  }, [audio.connected, audio.playbackEnabled, localFloor?.status, localFloor?.utteranceId, localFloor?.caption, localFloor?.speakerId, snapshot?.room.phaseId, stopLocalSpeech])
 
-  const connect = useCallback(async () => {
-    if (connectingPromise.current) return connectingPromise.current
+  const connectWithOptions = useCallback(async (options: { preservePreferences?: boolean } = {}) => {
     const state = current.current
-    if (!state || !audioRef.current.available || audioRef.current.connecting) return
+    if (!state || !audioRef.current.available) return
+    const channel = desiredChannelFor(state)
+    const targetKey = channelSessionKey(state)
+    if (connectingPromise.current) {
+      if (activeChannel.current === channel && attemptedChannelKey.current === targetKey) return connectingPromise.current
+      await detachSession({ resetPreferences: false })
+    }
+    userDisconnected.current = false
+    attemptedChannelKey.current = targetKey
     if (isLocalRoomMode()) {
-      if (audioRef.current.connected && playbackWanted.current) return
+      activeChannel.current = channel
+      connectedChannelKey.current = targetKey
+      hadSessionForGame.current = true
+      if (audioRef.current.connected && playbackWanted.current) {
+        patch({ channel })
+        return
+      }
       const version = ++generation.current
       await probeLocalTtsAvailability()
       if (version !== generation.current) return
-      playbackWanted.current = true
+      if (!options.preservePreferences) playbackWanted.current = true
       desiredMicrophone.current = false
-      patch({ connected: true, connecting: false, playbackEnabled: true, micEnabled: false, error: '' })
+      patch({ connected: true, connecting: false, channel, playbackEnabled: playbackWanted.current, micEnabled: false, error: '' })
       return
     }
-    if (session.current) {
+    if (session.current && connectedChannelKey.current === targetKey) {
       const room = session.current; const version = generation.current
       if (playbackWanted.current && room.canPlaybackAudio) return
       try { await room.startAudio(); if (version !== generation.current || session.current !== room) return; playbackWanted.current = true; for (const element of elements.current) element.muted = false; patch({ playbackEnabled: true, error: '' }) }
       catch { if (version === generation.current) patch({ error: 'Audio could not be unlocked. Try joining audio again.' }) }
       return
     }
+    if (session.current) await detachSession({ resetPreferences: false })
     const version = ++generation.current
-    patch({ connecting: true, error: '' })
+    activeChannel.current = channel
+    patch({ connecting: true, channel, error: '' })
     const run = (async () => {
       try {
         const { Room, RoomEvent, Track } = await import('livekit-client')
         if (version !== generation.current) return
-        const room = new Room({ adaptiveStream: true, dynacast: true, audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+        const room = new Room({
+          adaptiveStream: true,
+          dynacast: true,
+          audioCaptureDefaults: {
+            ...(audioRef.current.selectedMicrophoneId ? { deviceId: audioRef.current.selectedMicrophoneId } : {}),
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
         session.current = room
         const isCurrent = () => version === generation.current && session.current === room
         const attach = (track: RemoteTrack) => {
@@ -185,7 +260,7 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
         room.on(RoomEvent.AudioPlaybackStatusChanged, () => { if (isCurrent()) patch({ playbackEnabled: playbackWanted.current && room.canPlaybackAudio }) })
         room.on(RoomEvent.Disconnected, () => {
           if (session.current === room) {
-            generation.current++; session.current = null
+            generation.current++; session.current = null; connectedChannelKey.current = ''
             for (const element of elements.current) element.remove()
             elements.current.clear()
             patch({ connected: false, connecting: false, micEnabled: false })
@@ -194,20 +269,28 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
         room.on(RoomEvent.ParticipantPermissionsChanged, () => { if (isCurrent()) void synchronizeMicrophone() })
         room.on(RoomEvent.Reconnecting, () => { if (isCurrent()) { if (audioRef.current.pushToTalk) desiredMicrophone.current = false; void synchronizeMicrophone(); patch({ connecting: true }) } })
         room.on(RoomEvent.Reconnected, () => { if (isCurrent()) { patch({ connecting: false, connected: true }); void synchronizeMicrophone() } })
-        playbackWanted.current = true
-        try {
-          await room.startAudio()
-        } catch {
-          /* Auto-joining outside a user gesture may defer playback unlock until the next tap or keypress. */
+        if (!options.preservePreferences) playbackWanted.current = true
+        if (playbackWanted.current) {
+          try {
+            await room.startAudio()
+          } catch {
+            /* Auto-joining outside a user gesture may defer playback unlock until the next tap or keypress. */
+          }
         }
         if (!isCurrent()) { await room.disconnect(); return }
-        patch({ playbackEnabled: room.canPlaybackAudio })
-        const authorization = await roomRequest<{ url: string; token: string }>(`/api/rooms/${encodeURIComponent(state.room.code)}/voice-token`, {})
+        patch({ playbackEnabled: playbackWanted.current && room.canPlaybackAudio })
+        const authorization = await roomRequest<{ url: string; token: string; channel?: VoiceChannel }>(
+          `/api/rooms/${encodeURIComponent(state.room.code)}/voice-token`,
+          channel === 'mafia' ? { channel: 'mafia' } : {},
+        )
         if (version !== generation.current) { await room.disconnect(); return }
         await room.connect(authorization.url, authorization.token)
         if (version !== generation.current) { await room.disconnect(); return }
-        patch({ connected: true, connecting: false, playbackEnabled: room.canPlaybackAudio })
-        desiredMicrophone.current = !audioRef.current.pushToTalk
+        connectedChannelKey.current = targetKey
+        hadSessionForGame.current = true
+        patch({ connected: true, connecting: false, channel, playbackEnabled: playbackWanted.current && room.canPlaybackAudio })
+        if (!options.preservePreferences) desiredMicrophone.current = !audioRef.current.pushToTalk
+        else if (audioRef.current.pushToTalk) desiredMicrophone.current = false
         await synchronizeMicrophone()
         try {
           const devices = await navigator.mediaDevices.enumerateDevices()
@@ -215,25 +298,27 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
         } catch { /* A browser that hides its device list may still listen and type. */ }
       } catch (cause) {
         if (version !== generation.current) return
-        await disconnect(); patch({ error: cause instanceof Error ? cause.message : 'Could not connect room audio.', connecting: false })
+        await detachSession({ resetPreferences: false })
+        patch({ error: cause instanceof Error ? cause.message : 'Could not connect room audio.', connecting: false })
       }
     })().finally(() => {
       if (connectingPromise.current === run) connectingPromise.current = null
     })
     connectingPromise.current = run
     return run
-  }, [disconnect, patch, synchronizeMicrophone])
-  const gameKey = snapshot?.room.id && snapshot?.room.gameId ? `${snapshot.room.id}:${snapshot.room.gameId}` : ''
+  }, [detachSession, patch, synchronizeMicrophone])
+  const connect = useCallback(() => connectWithOptions(), [connectWithOptions])
+  const targetSessionKey = channelSessionKey(snapshot)
   useEffect(() => {
-    if (!gameKey) {
-      autoJoinedGame.current = ''
+    if (!targetSessionKey) {
+      attemptedChannelKey.current = ''
+      hadSessionForGame.current = false
       return
     }
-    if (!audio.available || !roomConnected || snapshot?.room.phase === 'game-over') return
-    if (autoJoinedGame.current === gameKey) return
-    autoJoinedGame.current = gameKey
-    void connect()
-  }, [gameKey, audio.available, roomConnected, snapshot?.room.phase, connect])
+    if (!audio.available || !roomConnected || snapshot?.room.phase === 'game-over' || userDisconnected.current) return
+    if (attemptedChannelKey.current === targetSessionKey) return
+    void connectWithOptions({ preservePreferences: hadSessionForGame.current })
+  }, [targetSessionKey, audio.available, roomConnected, snapshot?.room.phase, connectWithOptions])
   useEffect(() => {
     if (!audio.connected || audio.playbackEnabled || !playbackWanted.current || isLocalRoomMode()) return
     const unlock = () => {
@@ -259,7 +344,7 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       else patch({ micEnabled: false, error: '' })
       return
     }
-    if (!session.current || (enabled && !current.current?.self.capabilities.speak)) return
+    if (!session.current || (enabled && !canSpeakInChannel(current.current, activeChannel.current))) return
     desiredMicrophone.current = enabled
     await synchronizeMicrophone()
   }, [patch, synchronizeMicrophone])

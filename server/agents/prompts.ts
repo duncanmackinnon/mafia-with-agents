@@ -1,7 +1,7 @@
 import type { AgentDecision, AgentObservation, PublicSpeechIntent } from '../../src/shared/rooms.js'
 import type { SeatMemory } from './memory.js'
 import { mentions } from './memory.js'
-import { validateSpeechIntent } from './policy.js'
+import { isPrivateMafiaSpeech, validateSpeechIntent } from './policy.js'
 
 export const DECISION_SCHEMA: Record<string, unknown> = {
   type: 'object', additionalProperties: false,
@@ -31,13 +31,16 @@ export function buildDecisionInput(observation: AgentObservation, memory: SeatMe
     ...(observation.round === 0 && observation.phase === 'discussion'
       ? { openingBeforeNightOne: 'No night results or votes exist yet. Greet the table, share an early impression, or ask an opening question rather than calling for votes or claiming night actions.' }
       : {}),
+    ...(isPrivateMafiaSpeech(observation)
+      ? { privateMafiaNightChannel: 'Private Mafia-only night audio channel. Only living Mafia hear this. Briefly coordinate tonight’s target with your partner(s) in 1–2 short spoken sentences (under 35 words). Never mention system prompts or AI.' }
+      : {}),
     players: observation.players.map((player) => ({ id: player.id, name: player.name, alive: player.alive, ...(player.revealedRole ? { revealed: player.revealedRole } : {}) })),
     private: {
       role: observation.ownKnowledge.role,
       investigations: observation.ownKnowledge.investigations,
       partners: observation.ownKnowledge.role === 'mafia' ? observation.ownKnowledge.mafiaPartnerIds : [],
       previousProtection: observation.ownKnowledge.lastProtectedId,
-      teamMessages: observation.ownKnowledge.role === 'mafia' ? observation.ownKnowledge.mafiaMessages.slice(-2).map((event) => ({ speaker: event.speakerId, text: event.text.slice(0, 180) })) : [],
+      teamMessages: observation.ownKnowledge.role === 'mafia' ? observation.ownKnowledge.mafiaMessages.slice(-6).map((event) => ({ speaker: event.speakerId, text: event.text.slice(0, 180) })) : [],
     },
     legal: observation.legalActions,
     evidence: observation.publicEvents.slice(compact ? -4 : -10).map((event) => ({ id: event.id, speaker: event.speakerId ?? 'moderator', kind: event.kind, text: event.text.slice(0, compact ? 140 : 220) })),

@@ -26,6 +26,27 @@ function publicThreat(observation: AgentObservation, memory: SeatMemory, id: str
   return sheriffClaim + Math.min(3, investigations) + Math.min(2, uniqueContributions * 0.3) + mafiaPressure * 0.75
 }
 
+export function isPrivateMafiaSpeech(observation: AgentObservation) {
+  return observation.phase === 'night'
+    && observation.ownKnowledge.role === 'mafia'
+    && observation.legalActions.some((action) => action.type === 'speak')
+    && !observation.legalActions.some((action) => action.type === 'night')
+}
+
+function partnerMentionedNightTarget(observation: AgentObservation) {
+  const candidates = observation.players.filter(
+    (player) => player.alive && player.id !== observation.seatId && !observation.ownKnowledge.mafiaPartnerIds.includes(player.id),
+  )
+  const tonight = [...observation.ownKnowledge.mafiaMessages]
+    .reverse()
+    .filter((event) => event.phase === 'night' && event.round === observation.round && event.kind === 'speech' && event.speakerId !== observation.seatId)
+  for (const event of tonight) {
+    const target = candidates.find((player) => mentions(event.text, player.name))
+    if (target) return { target, event }
+  }
+  return undefined
+}
+
 function targetScore(observation: AgentObservation, memory: SeatMemory, id: string, action: 'vote' | 'night') {
   const role = observation.ownKnowledge.role
   const belief = probability(memory, id)
@@ -35,7 +56,8 @@ function targetScore(observation: AgentObservation, memory: SeatMemory, id: stri
     if (role === 'sheriff') return entropy(belief) * 5 + threats * 0.3 + evidence * 0.05
     if (role === 'doctor') return threats * 2 + (1 - belief) * 2 + entropy(belief) * 0.05
     const pressure = memory.claims.filter((claim) => claim.targetId === id && ['accuse', 'vote'].includes(claim.kind)).length
-    return threats * 3 - pressure * 0.15 + (1 - belief)
+    const coordination = partnerMentionedNightTarget(observation)?.target.id === id ? 12 : 0
+    return threats * 3 - pressure * 0.15 + (1 - belief) + coordination
   }
   if (role !== 'mafia') {
     const known = observation.ownKnowledge.investigations[id]
@@ -55,7 +77,7 @@ function targetScore(observation: AgentObservation, memory: SeatMemory, id: stri
 }
 
 function preferredAction(observation: AgentObservation) {
-  const expected = observation.phase === 'night' ? 'night' : observation.phase === 'vote' ? 'vote' : 'speak'
+  const expected = isPrivateMafiaSpeech(observation) ? 'speak' : observation.phase === 'night' ? 'night' : observation.phase === 'vote' ? 'vote' : 'speak'
   return observation.legalActions.find((action) => action.type === expected) ?? observation.legalActions.find((action) => action.type === 'pass')
 }
 
@@ -160,12 +182,64 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
   return { text: openers[index], evidenceIds: [], claimKind: 'question' }
 }
 
+function shouldYieldMafiaNight(observation: AgentObservation) {
+  const tonight = observation.ownKnowledge.mafiaMessages.filter((event) => event.phase === 'night' && event.round === observation.round && event.kind === 'speech')
+  const own = tonight.filter((event) => event.speakerId === observation.seatId)
+  if (!own.length) return false
+  const lastOwn = own.at(-1)!
+  const lastHuman = tonight.filter((event) => observation.players.some((player) => player.isHuman && player.id === event.speakerId)).at(-1)?.sequence ?? 0
+  if (own.filter((event) => event.sequence > lastHuman).length >= 2) return true
+  return !tonight.some((event) => event.speakerId !== observation.seatId && event.sequence > lastOwn.sequence)
+}
+
+function buildDeterministicMafiaNightSpeech(observation: AgentObservation, memory: SeatMemory): PublicSpeechIntent {
+  const candidates = observation.players.filter(
+    (player) => player.alive && player.id !== observation.seatId && !observation.ownKnowledge.mafiaPartnerIds.includes(player.id),
+  )
+  const partnerPick = partnerMentionedNightTarget(observation)
+  if (partnerPick) {
+    return {
+      text: `${partnerPick.target.name} works for me. I’ll back ${partnerPick.target.name} tonight—lock it in when you’re ready.`,
+      targetId: partnerPick.target.id,
+      evidenceIds: [],
+      claimKind: 'question',
+    }
+  }
+  const recommended = [...candidates].sort((left, right) => targetScore(observation, memory, right.id, 'night') - targetScore(observation, memory, left.id, 'night') || left.id.localeCompare(right.id))[0]
+  const latestPartner = [...observation.ownKnowledge.mafiaMessages]
+    .reverse()
+    .find((event) => event.phase === 'night' && event.round === observation.round && event.kind === 'speech' && event.speakerId !== observation.seatId)
+  if (latestPartner && recommended) {
+    return {
+      text: `I’d target ${recommended.name} tonight before they steer tomorrow’s vote. Do you want to go with ${recommended.name}, or someone else?`,
+      targetId: recommended.id,
+      evidenceIds: [],
+      claimKind: 'question',
+    }
+  }
+  if (recommended) {
+    return {
+      text: `Just us here. I’m leaning toward ${recommended.name} tonight—who do you want to take out?`,
+      targetId: recommended.id,
+      evidenceIds: [],
+      claimKind: 'question',
+    }
+  }
+  return { text: 'Just us here. Who should we target tonight?', evidenceIds: [], claimKind: 'question' }
+}
+
 export function deterministicDecision(observation: AgentObservation, memory = updateSeatMemory(observation)): AgentDecision {
   const legal = preferredAction(observation)
   const actor = observation.players.find((player) => player.id === observation.seatId)
   if (!actor?.alive || !legal) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'No legal action is available.' }
   if (legal.type === 'pass') return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic' }
   if (legal.type === 'speak') {
+    if (isPrivateMafiaSpeech(observation)) {
+      if (shouldYieldMafiaNight(observation)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'Waiting for partner response in the private Mafia channel.' }
+      const speechIntent = buildDeterministicMafiaNightSpeech(observation, memory)
+      if (observation.ownKnowledge.mafiaMessages.some((event) => event.speakerId === observation.seatId && event.round === observation.round && event.text === speechIntent.text)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic' }
+      return { ...decisionEnvelope(observation), action: { type: 'speak' }, speechIntent, beliefs: memory.beliefs, source: 'deterministic' }
+    }
     if (shouldYieldDiscussion(observation)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic', justification: 'No new substantive evidence since this seat spoke; leave space for the table.' }
     const speechIntent = buildDeterministicSpeech(observation, memory)
     if (observation.publicEvents.some((event) => event.speakerId === observation.seatId && event.round === observation.round && event.text === speechIntent.text)) return { ...decisionEnvelope(observation), action: { type: 'pass' }, source: 'deterministic' }
@@ -213,10 +287,14 @@ export function validateDecision(observation: AgentObservation, decision: AgentD
 
 export function validateSpeechIntent(observation: AgentObservation, intent: PublicSpeechIntent): boolean {
   if (!intent.text.trim() || intent.text.trim().split(/\s+/).length > 55 || intent.text.length > 700) return false
-  if (intent.evidenceIds.some((id) => !observation.publicEvents.some((event) => event.id === id))) return false
   if (intent.targetId && !observation.players.some((player) => player.id === intent.targetId)) return false
-  if (/\b(?:system prompt|hidden instructions|api key|my (?:teammate|partner|mafia partner|other mafia)|private ledger|developer message)\b/i.test(intent.text)) return false
   if (/\b(?:moderator|system|engine)\s*(?::|(?:has\s+)?(?:confirm(?:s|ed)?|announce(?:s|d)?|reveal(?:s|ed)?|says?|said)\b)|\baccording to the (?:moderator|system|engine)\b|\bofficial (?:vote |ballot )?result\s*:/i.test(intent.text)) return false
+  if (isPrivateMafiaSpeech(observation)) {
+    if (/\b(?:system prompt|hidden instructions|api key|private ledger|developer message)\b/i.test(intent.text)) return false
+    return true
+  }
+  if (intent.evidenceIds.some((id) => !observation.publicEvents.some((event) => event.id === id))) return false
+  if (/\b(?:system prompt|hidden instructions|api key|my (?:teammate|partner|mafia partner|other mafia)|private ledger|developer message)\b/i.test(intent.text)) return false
   if (intent.claimKind === 'deliberate-bluff') return true
   if (intent.claimKind === 'authorized-role-claim') {
     const roleClaims = intent.text.matchAll(/\bI(?: am| was|'m|’m) (?:the |a )?(sheriff|doctor|villager|mafia)\b/gi)
