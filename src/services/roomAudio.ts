@@ -77,12 +77,18 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
     if ((!roomConnected || !snapshot?.self.capabilities.speak) && audioRef.current.pushToTalk) desiredMicrophone.current = false
     void synchronizeMicrophone()
   }, [snapshot?.self.capabilities.speak, roomConnected, synchronizeMicrophone])
-  useEffect(() => {
-    if (snapshot?.room.floor.status === 'speaking' && !activeHumans.current && !snapshot.room.humanSpeakingIds.length && snapshot.room.floor.utteranceId !== interruptedUtterance.current) {
-      botMuted.current = false
-      for (const element of elements.current) if (element.dataset.mafiaBot === 'true') element.muted = !audioRef.current.playbackEnabled
+  // LiveKit and the coordinator can report the end of speech in either order.
+  // Reconcile both signals even if the bot's turn hasn't changed since then.
+  const syncBotPlayback = useCallback(() => {
+    const state = current.current?.room
+    const id = state?.floor.utteranceId
+    const interrupted = !!id && id === interruptedUtterance.current
+    botMuted.current = activeHumans.current || !!state?.humanSpeakingIds.length || interrupted
+    for (const element of elements.current) {
+      if (element.dataset.mafiaBot === 'true') element.muted = !playbackWanted.current || botMuted.current
     }
-  }, [snapshot?.room.floor.utteranceId, snapshot?.room.floor.status])
+  }, [])
+  useEffect(syncBotPlayback, [syncBotPlayback, snapshot?.room.floor.utteranceId, snapshot?.room.humanSpeakingIds.length])
   useEffect(() => {
     if (!isLocalRoomMode() || !audio.connected || !audio.playbackEnabled) return
     const floor = snapshot?.room.floor
@@ -192,12 +198,15 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       room.on(RoomEvent.Reconnected, () => { if (isCurrent()) { patch({ connecting: false, connected: true }); void synchronizeMicrophone() } })
       room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
         if (!isCurrent()) return
-        activeHumans.current = speakers.some((speaker) => current.current?.room.seats.some((seat) => seat.id === speaker.identity && seat.isHuman && seat.alive))
-        if (activeHumans.current) {
-          interruptedUtterance.current = current.current?.room.floor.utteranceId
-          botMuted.current = true
-          for (const element of elements.current) if (element.dataset.mafiaBot === 'true') element.muted = true
+        const speaking = speakers.some((speaker) => current.current?.room.seats.some((seat) => seat.id === speaker.identity && seat.isHuman && seat.alive))
+        // Only the turn already playing at the start of an interruption is cancelled.
+        // A repeated speaker update must not mark the following reply as interrupted.
+        if (speaking && !activeHumans.current) {
+          const floor = current.current?.room.floor
+          interruptedUtterance.current = floor?.status === 'speaking' ? floor.utteranceId : undefined
         }
+        activeHumans.current = speaking
+        syncBotPlayback()
       })
       await room.startAudio()
       if (!isCurrent()) { await room.disconnect(); return }
@@ -218,7 +227,7 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       if (version !== generation.current) return
       await disconnect(); patch({ error: cause instanceof Error ? cause.message : 'Could not connect room audio.', connecting: false })
     }
-  }, [disconnect, patch, synchronizeMicrophone])
+  }, [disconnect, patch, synchronizeMicrophone, syncBotPlayback])
   const setMicrophone = useCallback(async (enabled: boolean) => {
     if (isLocalRoomMode()) {
       if (enabled) patch({ micEnabled: false, error: 'Live ElevenLabs voice playback is active for characters; type your response in the discussion box.' })
