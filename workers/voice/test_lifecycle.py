@@ -294,3 +294,35 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             pub = controller.rooms[('ROOM', 'public')]
             self.assertFalse(pub.gate.cancelled)
             await controller.close()
+
+    async def test_transcribe_reconnects_after_transient_websocket_drop_without_failing_room(self):
+        attempts = 0
+        class ReconnectingSpeech(ProviderSocket):
+            def __init__(self, fail):
+                super().__init__()
+                self.fail = fail
+            def __aiter__(self):
+                async def events():
+                    if self.fail:
+                        raise main.websockets.exceptions.ConnectionClosedError(None, None)
+                    yield json.dumps({'message_type': 'committed_transcript', 'text': 'Recovered after socket drop.'})
+                return events()
+
+        def connect(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            return ReconnectingSpeech(fail=(attempts == 1))
+
+        frames = SilentFrames()
+        self.controller.reserve.return_value = {'reservation': {'reservationId': 'receipt'}, 'maximumMicros': 1000}
+        with patch.object(main.rtc, 'AudioStream', return_value=frames), \
+             patch.object(main.websockets, 'connect', side_effect=connect), \
+             patch.object(main, 'STT_RECONNECT_DELAY_SECONDS', 0.01), \
+             patch.dict(main.os.environ, {'ELEVENLABS_API_KEY': 'fake-test-only'}), \
+             self.assertLogs('mafia.voice', level='WARNING'):
+            await asyncio.wait_for(self.room.transcribe('alice', object(), 'discussion'), 1.0)
+        self.assertEqual(attempts, 2)
+        sent = [call.args[0] for call in self.controller.send.await_args_list]
+        self.assertFalse(any(item.get('type') == 'failure' for item in sent))
+        transcripts = [item['event']['text'] for item in sent if item.get('type') == 'event' and item['event']['type'] == 'human-transcript']
+        self.assertEqual(transcripts, ['Recovered after socket drop.'])

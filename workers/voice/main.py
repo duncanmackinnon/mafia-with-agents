@@ -19,6 +19,7 @@ from connections import VoiceConnections
 load_dotenv()
 LOG = logging.getLogger('mafia.voice')
 STT_RENEW_AFTER_SECONDS = 6
+STT_RECONNECT_DELAY_SECONDS = 0.25
 TTS_RECEIVE_TIMEOUT_SECONDS = 10
 TTS_RETRY_DELAY_SECONDS = 0.45
 
@@ -254,6 +255,8 @@ class VoiceRoom:
             'commit_strategy': 'vad', 'vad_silence_threshold_secs': 0.4,
         })
         stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1, frame_size_ms=30, capacity=40)
+        lease_started = 0.0
+        consecutive_drops = 0
         try:
             lease = await self.controller.reserve(self, seat)
             if not lease.get('reservation'):
@@ -262,61 +265,97 @@ class VoiceRoom:
                 return
             lease_started = time.monotonic()
             dispatched = True
-            async with websockets.connect(endpoint, additional_headers={'xi-api-key': key}, max_size=1_048_576, open_timeout=5) as speech:
-                async def renew_lease():
-                    nonlocal lease, lease_started
-                    try:
-                        while True:
-                            await asyncio.sleep(max(0, STT_RENEW_AFTER_SECONDS - (time.monotonic() - lease_started)))
-                            previous = lease
-                            renewal_started = time.monotonic()
-                            renewed = await self.controller.reserve(self, seat)
-                            if not renewed.get('reservation'):
-                                await speech.close()
-                                return
-                            lease, lease_started = renewed, renewal_started
-                            await self.settle(previous['reservation']['reservationId'], previous['maximumMicros'], True)
-                    except (Exception, asyncio.CancelledError):
-                        await speech.close()
-                        raise
-
-                async def receive():
-                    caption_at = 0
-                    async for raw in speech:
-                        result = json.loads(raw)
-                        if result.get('message_type') == 'partial_transcript':
-                            text = result.get('text', '').strip()
-                            stamp = time.monotonic()
-                            if text and stamp - caption_at >= 0.25 and seat in self.allowed and phase_id == self.phase_id:
-                                caption_at = stamp
-                                await self.event('human-caption', phase_id, seatId=seat, text=text[:2000])
-                        elif result.get('message_type') in ('committed_transcript', 'committed_transcript_with_timestamps'):
-                            text = result.get('text', '').strip()
-                            if text and seat in self.allowed and phase_id == self.phase_id:
-                                await self.event('human-transcript', phase_id, seatId=seat, text=text[:2000])
-                        elif 'error' in result.get('message_type', ''):
-                            detail = result.get('error') or result.get('message') or result.get('message_type')
-                            raise RuntimeError(f'Transcription provider rejected the audio stream: {detail}')
-                async def transmit():
-                    async for frame_event in stream:
-                        if seat not in self.allowed or phase_id != self.phase_id:
-                            break
-                        pcm = bytes(frame_event.frame.data)
-                        if len(pcm) == 960:
-                            change = activity.push(vad.is_speech(pcm, 16000))
-                            if change is not None:
-                                await self.event('human-speaking', phase_id, seatId=seat, speaking=change)
-                        await speech.send(json.dumps({'message_type': 'input_audio_chunk',
-                                                      'audio_base_64': base64.b64encode(pcm).decode(), 'sample_rate': 16000}))
-                tasks = [asyncio.create_task(receive()), asyncio.create_task(renew_lease()), asyncio.create_task(transmit())]
+            while not self.closed and seat not in self.muted and seat in self.allowed and phase_id == self.phase_id:
+                if consecutive_drops > 0 and time.monotonic() - lease_started >= STT_RENEW_AFTER_SECONDS:
+                    previous = lease
+                    renewal_started = time.monotonic()
+                    renewed = await self.controller.reserve(self, seat)
+                    if not renewed.get('reservation'):
+                        return
+                    lease, lease_started = renewed, renewal_started
+                    await self.settle(previous['reservation']['reservationId'], previous['maximumMicros'], True)
+                    if self.closed or seat in self.muted or seat not in self.allowed or phase_id != self.phase_id:
+                        return
+                lease_denied = False
+                stream_ended = False
+                connected_at = time.monotonic()
                 try:
-                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                    for task in done:
-                        task.result()
-                finally:
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    async with websockets.connect(endpoint, additional_headers={'xi-api-key': key}, max_size=1_048_576, open_timeout=5) as speech:
+                        async def renew_lease():
+                            nonlocal lease, lease_started, lease_denied
+                            try:
+                                while True:
+                                    await asyncio.sleep(max(0, STT_RENEW_AFTER_SECONDS - (time.monotonic() - lease_started)))
+                                    previous = lease
+                                    renewal_started = time.monotonic()
+                                    renewed = await self.controller.reserve(self, seat)
+                                    if not renewed.get('reservation'):
+                                        lease_denied = True
+                                        await speech.close()
+                                        return
+                                    lease, lease_started = renewed, renewal_started
+                                    await self.settle(previous['reservation']['reservationId'], previous['maximumMicros'], True)
+                            except (Exception, asyncio.CancelledError):
+                                await speech.close()
+                                raise
+
+                        async def receive():
+                            caption_at = 0
+                            async for raw in speech:
+                                result = json.loads(raw)
+                                if result.get('message_type') == 'partial_transcript':
+                                    text = result.get('text', '').strip()
+                                    stamp = time.monotonic()
+                                    if text and stamp - caption_at >= 0.25 and seat in self.allowed and phase_id == self.phase_id:
+                                        caption_at = stamp
+                                        await self.event('human-caption', phase_id, seatId=seat, text=text[:2000])
+                                elif result.get('message_type') in ('committed_transcript', 'committed_transcript_with_timestamps'):
+                                    text = result.get('text', '').strip()
+                                    if text and seat in self.allowed and phase_id == self.phase_id:
+                                        await self.event('human-transcript', phase_id, seatId=seat, text=text[:2000])
+                                elif 'error' in result.get('message_type', ''):
+                                    detail = result.get('error') or result.get('message') or result.get('message_type')
+                                    raise RuntimeError(f'Transcription provider rejected the audio stream: {detail}')
+
+                        async def transmit():
+                            nonlocal stream_ended
+                            async for frame_event in stream:
+                                if seat not in self.allowed or phase_id != self.phase_id:
+                                    stream_ended = True
+                                    break
+                                pcm = bytes(frame_event.frame.data)
+                                if len(pcm) == 960:
+                                    change = activity.push(vad.is_speech(pcm, 16000))
+                                    if change is not None:
+                                        await self.event('human-speaking', phase_id, seatId=seat, speaking=change)
+                                await speech.send(json.dumps({'message_type': 'input_audio_chunk',
+                                                              'audio_base_64': base64.b64encode(pcm).decode(), 'sample_rate': 16000}))
+                            stream_ended = True
+
+                        tasks = [asyncio.create_task(receive()), asyncio.create_task(renew_lease()), asyncio.create_task(transmit())]
+                        try:
+                            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                            for task in done:
+                                task.result()
+                        finally:
+                            for task in tasks:
+                                task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                    break
+                except websockets.exceptions.ConnectionClosed as error:
+                    if lease_denied or stream_ended or self.closed or seat in self.muted or seat not in self.allowed or phase_id != self.phase_id:
+                        break
+                    if time.monotonic() - connected_at >= 5:
+                        consecutive_drops = 0
+                    consecutive_drops += 1
+                    if consecutive_drops > 3:
+                        raise
+                    LOG.warning('Microphone transcription stream closed (%s); reconnecting (%d/3)', error, consecutive_drops)
+                    if activity.speaking:
+                        activity = VoiceActivity()
+                        with contextlib.suppress(Exception):
+                            await self.event('human-speaking', phase_id, seatId=seat, speaking=False)
+                    await asyncio.sleep(STT_RECONNECT_DELAY_SECONDS)
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -245,7 +245,7 @@ function SpeakerSpotlight({ room, self }: { room: RoomView; self: SelfView }) {
     return caption ? [{ seat, text: caption.text }] : []
   })
   const bot = room.seats.find((seat) => seat.id === room.floor.speakerId)
-  const lastSpeech = room.transcript.filter((event) => event.kind === 'speech').at(-1)
+  const lastSpeech = room.transcript.filter((event) => event.kind === 'speech' && event.round === room.round).at(-1)
   const current = room.floor.status === 'speaking' && activeHumans.length === 0 && humanCaptions.length === 0
   if (room.phase === 'game-over') return null
   if (room.phase === 'night' && self.capabilities.mafiaChat) {
@@ -259,21 +259,23 @@ function SpeakerSpotlight({ room, self }: { room: RoomView; self: SelfView }) {
     const mafiaBot = room.seats.find((seat) => seat.id === mafiaFloor.speakerId)
     const lastMafiaSpeech = self.mafiaMessages.filter((event) => event.round === room.round && event.phase === 'night').at(-1)
     const mafiaCurrent = mafiaFloor.status === 'speaking' && activeMafiaHumans.length === 0 && mafiaCaptions.length === 0
+    const mafiaPendingAudio = (mafiaCurrent && !mafiaFloor.caption) || mafiaFloor.status === 'preparing'
     return <div className={`table-spotlight discussion-spotlight mafia-night-spotlight ${mafiaCurrent ? 'has-speaker' : ''} ${mafiaCaptions.length ? 'has-human-captions' : ''}`}>
       <div className="live-label mafia-live-label"><LockKeyhole size={11} />{activeMafiaHumans.length || mafiaCurrent ? 'Mafia speaking' : mafiaCaptions.length ? 'Mafia live captions' : mafiaFloor.status === 'preparing' ? 'Partner replying' : 'Private Mafia channel'}</div>
       <div className="spotlight-speakers">{activeMafiaHumans.length ? activeMafiaHumans.map((seat) => <span className="human-speaker-chip is-mafia-chip" key={seat.id}><AudioLines size={14} />{seat.name}</span>) : <h2>{mafiaCaptions.length ? 'Between partners' : mafiaCurrent || mafiaFloor.status === 'preparing' ? mafiaBot?.name ?? 'Your partner' : 'Mafia night channel'}</h2>}</div>
       {mafiaCaptions.length ? <section className="human-live-captions" aria-label="Live Mafia captions" aria-live="polite" aria-relevant="additions text" tabIndex={0}>
         {mafiaCaptions.map(({ seat, text }) => <article className="human-live-caption is-mafia-caption" key={seat.id} aria-label={`${seat.name}, live Mafia caption`}><div className="human-caption-byline"><strong>{seat.name}</strong><span>Private · Live caption</span></div><p>{text}</p></article>)}
-      </section> : <div className="spotlight-quote">{activeMafiaHumans.length ? <p className="spotlight-idle">Waiting for private captions…</p> : mafiaFloor.caption && (mafiaCurrent || mafiaFloor.status === 'interrupted') ? <><p>“{mafiaFloor.caption}”</p><span className="caption-status">{mafiaFloor.status === 'interrupted' ? 'Interrupted' : 'Private · Live caption'}</span></> : mafiaFloor.status === 'preparing' ? null : lastMafiaSpeech ? <><p>“{lastMafiaSpeech.text}”</p><span className="caption-status">{lastMafiaSpeech.speaker} · Mafia only{lastMafiaSpeech.interrupted ? ' · Interrupted' : ''}</span></> : <p className="spotlight-idle">Only living Mafia can hear or read this channel.</p>}</div>}
+      </section> : <div className="spotlight-quote">{mafiaFloor.caption && (mafiaCurrent || mafiaFloor.status === 'interrupted') ? <><p>“{mafiaFloor.caption}”</p><span className="caption-status">{mafiaFloor.status === 'interrupted' ? 'Interrupted' : 'Private · Live caption'}</span></> : mafiaPendingAudio ? null : lastMafiaSpeech ? <><p>“{lastMafiaSpeech.text}”</p><span className="caption-status">{lastMafiaSpeech.speaker} · Mafia only{lastMafiaSpeech.interrupted ? ' · Interrupted' : ''}</span></> : <p className="spotlight-idle">Only living Mafia can hear or read this channel.</p>}</div>}
     </div>
   }
   if (room.phase !== 'discussion') return <div className={`table-spotlight phase-spotlight spotlight-${room.phase}`}><div className="spotlight-symbol" aria-hidden="true">{room.phase === 'night' ? <Moon size={36} /> : room.phase === 'vote' ? <Fingerprint size={36} /> : room.phase === 'dawn' ? <Sun size={36} /> : room.phase === 'verdict' ? <Shield size={36} /> : <LockKeyhole size={34} />}</div><h2>{PHASE_LABEL[room.phase]}</h2></div>
+  const publicPendingAudio = (current && !room.floor.caption) || room.floor.status === 'preparing'
   return <div className={`table-spotlight discussion-spotlight ${current ? 'has-speaker' : ''} ${humanCaptions.length ? 'has-human-captions' : ''}`}>
     <div className="live-label">{activeHumans.length || current ? 'Speaking' : humanCaptions.length ? 'Live captions' : room.floor.status === 'preparing' ? 'Preparing a reply' : room.round === 0 ? 'Before Night 1' : 'Discussion'}</div>
     <div className="spotlight-speakers">{activeHumans.length ? activeHumans.map((seat) => <span className="human-speaker-chip" key={seat.id}><AudioLines size={14} />{seat.name}</span>) : <h2>{humanCaptions.length ? 'The room, in words' : current || room.floor.status === 'preparing' ? bot?.name ?? 'The table' : 'The floor is open'}</h2>}</div>
     {humanCaptions.length ? <section className="human-live-captions" aria-label="Live human captions" aria-live="polite" aria-relevant="additions text" tabIndex={0}>
       {humanCaptions.map(({ seat, text }) => <article className="human-live-caption" key={seat.id} aria-label={`${seat.name}, live caption`}><div className="human-caption-byline"><strong>{seat.name}</strong><span>Live caption</span></div><p>{text}</p></article>)}
-    </section> : <div className="spotlight-quote">{activeHumans.length ? <p className="spotlight-idle">Waiting for captions…</p> : room.floor.caption && (current || room.floor.status === 'interrupted') ? <><p>“{room.floor.caption}”</p><span className="caption-status">{room.floor.status === 'interrupted' ? 'Interrupted' : 'Live caption'}</span></> : room.floor.status === 'preparing' ? null : lastSpeech ? <><p>“{lastSpeech.text}”</p><span className="caption-status">{lastSpeech.speaker} · Last heard{lastSpeech.interrupted ? ' · Interrupted' : ''}</span></> : <p className="spotlight-idle">{room.round === 0 ? 'Say hello before the first night begins.' : 'No statements yet.'}</p>}</div>}
+    </section> : <div className="spotlight-quote">{room.floor.caption && (current || room.floor.status === 'interrupted') ? <><p>“{room.floor.caption}”</p><span className="caption-status">{room.floor.status === 'interrupted' ? 'Interrupted' : 'Live caption'}</span></> : publicPendingAudio ? null : lastSpeech ? <><p>“{lastSpeech.text}”</p><span className="caption-status">{lastSpeech.speaker} · Last heard{lastSpeech.interrupted ? ' · Interrupted' : ''}</span></> : <p className="spotlight-idle">{room.round === 0 ? 'Say hello before the first night begins.' : 'No statements yet.'}</p>}</div>}
   </div>
 }
 

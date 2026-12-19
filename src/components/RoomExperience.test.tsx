@@ -402,4 +402,31 @@ describe('Mafia room experience', () => {
     expect(screen.queryByRole('button', { name: /Mafia microphone/i })).toBeNull()
     expect(screen.queryByRole('region', { name: 'Live Mafia captions' })).toBeNull()
   })
+
+  it('does not flash the previous quote in the spotlight while new audio has started without captions yet', () => {
+    const mafiaNight = fixture('night')
+    mafiaNight.self.role = 'mafia'
+    mafiaNight.self.teammates = [{ id: 'agent', name: 'Mara' }]
+    mafiaNight.self.capabilities.mafiaChat = true
+    mafiaNight.self.mafiaMessages = [{
+      id: 'm-1', sequence: 1, round: 1, phase: 'night', speakerId: 'alice', speaker: 'Alice',
+      text: 'Previous mafia line.', kind: 'speech', createdAt: Date.now(),
+    }]
+    mafiaNight.self.mafiaFloor = { status: 'speaking', speakerId: 'agent', utteranceId: 'u-1' }
+
+    const { container, rerender } = render(<RoomExperience {...props(mafiaNight)} />)
+    const spotlight = container.querySelector('.table-spotlight')!
+    expect(within(spotlight as HTMLElement).queryByText(/Previous mafia line/)).toBeNull()
+
+    // Once Day 1 begins, Opening Talk (round 0) speech does not appear as Day 1's spotlight quote.
+    const day1 = fixture('discussion')
+    day1.room.round = 1
+    day1.room.transcript = [{
+      id: 'p-0', sequence: 1, round: 0, phase: 'discussion', speakerId: 'agent', speaker: 'Mara',
+      text: 'Opening talk line.', kind: 'speech', createdAt: Date.now(),
+    }]
+    rerender(<RoomExperience {...props(day1)} />)
+    const daySpotlight = container.querySelector('.table-spotlight')!
+    expect(within(daySpotlight as HTMLElement).queryByText(/Opening talk line/)).toBeNull()
+  })
 })
