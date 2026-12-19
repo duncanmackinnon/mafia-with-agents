@@ -228,5 +228,24 @@ describe('Milestone 1: liveness, current-day filter, planKey safety, and duplica
     addSpeech(obs, 2, 'I deny that claim.')
     addSpeech(obs, 3, 'No counterclaim so far.')
     expect(isBeliefReadyToVote(obs, updateSeatMemory(obs), false)).toBe(true)
+
+    // A regular villager who has publicly committed to a vote today is also ready once half the table has spoken.
+    const vObs = makeObservation('villager', 0, 6)
+    vObs.phase = 'discussion'
+    vObs.round = 1
+    addSpeech(vObs, 0, `I'm staying on ${vObs.players[3].name} today.`)
+    addSpeech(vObs, 1, `My vote is on ${vObs.players[3].name} as well.`)
+    addSpeech(vObs, 2, `I'm voting ${vObs.players[4].name}.`)
+    expect(isBeliefReadyToVote(vObs, updateSeatMemory(vObs), false)).toBe(true)
+
+    // In Round 0, once half the living table has greeted, greeted bots are ready for Night 1.
+    const r0 = makeObservation('villager', 0, 6)
+    r0.phase = 'discussion'
+    r0.round = 0
+    addSpeech(r0, 0, 'Good evening everyone.')
+    expect(isBeliefReadyToVote(r0, updateSeatMemory(r0), false)).toBe(false)
+    addSpeech(r0, 1, 'Ready to see how night goes.')
+    addSpeech(r0, 2, 'Hello table.')
+    expect(isBeliefReadyToVote(r0, updateSeatMemory(r0), false)).toBe(true)
   })
 })

@@ -378,26 +378,24 @@ function ActionDock({ snapshot, selectedTarget, pending, connected, onCommand, o
   const blocked = pending || !connected || room.suspended
   const send = (command: RoomAction) => { void Promise.resolve(onCommand(command)).catch(() => undefined) }
   const preNightDiscussion = room.phase === 'discussion' && room.round === 0
-  const hostCanStartNight = preNightDiscussion && self.seatId === room.hostId && Boolean(me?.alive)
   const livingCount = room.seats.filter((seat) => seat.alive).length
   const voteCallIds = room.voteCallIds ?? []
   const voteCallQuorum = room.voteCallQuorum ?? Math.floor(livingCount / 2) + 1
-  const canCallVote = !preNightDiscussion && Boolean(me?.alive)
-  const hasCalledVote = voteCallIds.includes(self.seatId)
+  const canCallAdvance = Boolean(me?.alive)
+  const hasCalledAdvance = voteCallIds.includes(self.seatId)
   if (room.phase === 'discussion') return <section className="action-dock discussion-dock" aria-label="Your discussion controls">
     <div className="dock-topline"><h2>{me?.alive ? (preNightDiscussion ? 'Talk before Night 1' : 'Speak to the table') : 'Spectating'}</h2><AudioControls {...audioProps} micAllowed={self.capabilities.speak && connected && !room.suspended} /></div>
     {self.capabilities.speak
       ? <TextComposer disabled={blocked} placeholder={preNightDiscussion ? 'Say hello before Night 1…' : 'Make your case to the table…'} onSubmit={(text) => onCommand({ type: 'statement', payload: { text } })} />
       : <p className="dock-note">{me?.alive ? 'Your seat can’t speak right now.' : 'Eliminated players can follow the discussion.'}</p>}
-    {hostCanStartNight && <div className="discussion-dock-footer"><button type="button" className="button button-subtle call-vote-button" disabled={blocked} onClick={() => send({ type: 'advance' })}>Begin Night 1</button></div>}
-    {canCallVote && <div className="discussion-dock-footer">
+    {canCallAdvance && <div className="discussion-dock-footer">
       <p className="dock-note">
         {voteCallIds.length >= voteCallQuorum
-          ? `${voteCallIds.length} of ${voteCallQuorum} ready — opening the vote…`
-          : `${voteCallIds.length} of ${voteCallQuorum} ready to vote (majority needed)`}
+          ? `${voteCallIds.length} of ${voteCallQuorum} ready — ${preNightDiscussion ? 'starting Night 1…' : 'opening the vote…'}`
+          : `${voteCallIds.length} of ${voteCallQuorum} ${preNightDiscussion ? 'ready for Night 1' : 'ready to vote'} (majority needed)`}
       </p>
-      <button type="button" className="button button-subtle call-vote-button" disabled={blocked || hasCalledVote} onClick={() => send({ type: 'advance' })}>
-        {hasCalledVote ? 'Vote called' : 'Call the vote'}
+      <button type="button" className="button button-subtle call-vote-button" disabled={blocked || hasCalledAdvance} onClick={() => send({ type: 'advance' })}>
+        {preNightDiscussion ? (hasCalledAdvance ? 'Ready for Night 1' : 'Begin Night 1') : (hasCalledAdvance ? 'Vote called' : 'Call the vote')}
       </button>
     </div>}
   </section>

@@ -354,23 +354,29 @@ describe('Mafia room experience', () => {
     expect(within(screen.getByRole('dialog', { name: 'Leave this room?' })).getByText(/leaving will close this room/i)).toBeTruthy()
   })
 
-  it('presents opening talk before Night 1 with a Begin Night 1 control for the host in multiplayer', () => {
+  it('presents opening talk before Night 1 with a majority ready count and Begin Night 1 control for every living player', () => {
     const opening = fixture('discussion')
     opening.room.round = 0
+    opening.room.voteCallIds = ['agent-1']
+    opening.room.voteCallQuorum = 4
     const hostInput = props(opening)
     const { rerender } = render(<RoomExperience {...hostInput} />)
     expect(screen.getByText('OPENING')).toBeTruthy()
     expect(screen.getByText('Opening talk')).toBeTruthy()
     expect(screen.getByText('Before Night 1')).toBeTruthy()
     expect(screen.getByRole('heading', { name: 'Talk before Night 1' })).toBeTruthy()
+    expect(screen.getByText(/1 of 4 ready for Night 1/i)).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Call the vote' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Begin Night 1' }))
     expect(hostInput.onCommand).toHaveBeenCalledWith({ type: 'advance' })
 
     const guestOpening = structuredClone(opening)
     guestOpening.self.seatId = 'bob'
+    guestOpening.room.voteCallIds = ['agent-1', 'bob']
     rerender(<RoomExperience {...props(guestOpening)} />)
-    expect(screen.queryByRole('button', { name: 'Begin Night 1' })).toBeNull()
+    expect(screen.getByText(/2 of 4 ready for Night 1/i)).toBeTruthy()
+    const readyBtn = screen.getByRole('button', { name: 'Ready for Night 1' })
+    expect((readyBtn as HTMLButtonElement).disabled).toBe(true)
   })
 
   it('shows private Mafia night audio controls, live captions, and speaker badges only to living Mafia during night', () => {

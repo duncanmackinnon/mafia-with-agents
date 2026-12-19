@@ -234,6 +234,17 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
   let changed = false
   const game = room.game
   if (game && game.phase !== 'game-over') {
+    if (room.floor.status !== 'idle' && now >= room.nextAgentAt) {
+      room.floor = { status: 'idle' }
+      room.nextAgentAt = now + 600
+      room.revision += 1
+      changed = true
+    } else if ((room.mafiaFloor?.status ?? 'idle') !== 'idle' && now >= (room.mafiaNextAgentAt ?? 0)) {
+      room.mafiaFloor = { status: 'idle' }
+      room.mafiaNextAgentAt = now + 600
+      changed = true
+    }
+
     const soloMode = countLivingHumans(room) <= 1
     const phaseElapsed = now - game.phaseStartedAt
     const shouldTimeoutAdvance = game.deadline !== null && now >= game.deadline
@@ -258,15 +269,6 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
       room.speechCounts = {}
       room.yieldedObservations = {}
       room.revision += 1
-      changed = true
-    } else if (room.floor.status !== 'idle' && now >= room.nextAgentAt) {
-      room.floor = { status: 'idle' }
-      room.nextAgentAt = now + 600
-      room.revision += 1
-      changed = true
-    } else if ((room.mafiaFloor?.status ?? 'idle') !== 'idle' && now >= (room.mafiaNextAgentAt ?? 0)) {
-      room.mafiaFloor = { status: 'idle' }
-      room.mafiaNextAgentAt = now + 600
       changed = true
     }
 
@@ -358,45 +360,44 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
           )
         })
 
-      const nextSpeaker = ordered[0]
-      if (nextSpeaker) {
-        const observation = projectAgentObservation(room, nextSpeaker.id, now)
-        const decision = deterministicDecision(observation)
-        const addedCall = game.round >= 1 && decision.readyToVote ? submitVoteCall(game, nextSpeaker.id) : false
-        const text = decision.action.type === 'speak' ? decision.speechIntent?.text.trim().slice(0, 1200) : undefined
-        if (text) {
-          if (room.yieldedObservations) delete room.yieldedObservations[nextSpeaker.id]
-          submitMatchSpeech(game, nextSpeaker.id, text, now)
-          const utteranceId = randomUuid()
-          const durationMs = Math.min(5200, Math.max(2200, text.length * 38))
-          room.floor = {
-            status: 'speaking',
-            speakerId: nextSpeaker.id,
-            utteranceId,
-            caption: text,
-          }
-          room.speechCounts[nextSpeaker.id] = (room.speechCounts[nextSpeaker.id] ?? 0) + 1
-          room.lastAgentSeatId = nextSpeaker.id
-          room.nextAgentAt = now + durationMs
+      for (const actor of actors) {
+        if ((game.voteCalls ?? []).includes(actor.id)) continue
+        const obs = projectAgentObservation(room, actor.id, now)
+        const yielded = room.yieldedObservations?.[actor.id] === obs.observationVersion
+        if (isBeliefReadyToVote(obs, updateSeatMemory(obs), yielded) && submitVoteCall(game, actor.id)) {
           room.revision += 1
           changed = true
-        } else {
-          room.yieldedObservations ??= {}
-          room.yieldedObservations[nextSpeaker.id] = observation.observationVersion
-          room.nextAgentAt = now + 200
-          if (addedCall) room.revision += 1
-          changed = true
         }
-      } else if (game.round >= 1) {
-        const lastSpeechAt = [...game.events].reverse().find(e => e.audience === 'public' && e.kind === 'speech' && e.round === game.round)?.createdAt ?? game.phaseStartedAt
-        if (now - lastSpeechAt >= 6_000 && phaseElapsed >= 15_000) {
-          for (const actor of actors) {
-            if ((game.voteCalls ?? []).includes(actor.id)) continue
-            const obs = projectAgentObservation(room, actor.id, now)
-            if (isBeliefReadyToVote(obs, updateSeatMemory(obs), true) && submitVoteCall(game, actor.id)) {
-              room.revision += 1
-              changed = true
+      }
+      if (!canAdvanceEarly(game)) {
+        const nextSpeaker = ordered[0]
+        if (nextSpeaker) {
+          const observation = projectAgentObservation(room, nextSpeaker.id, now)
+          const decision = deterministicDecision(observation)
+          const addedCall = decision.readyToVote ? submitVoteCall(game, nextSpeaker.id) : false
+          const text = decision.action.type === 'speak' ? decision.speechIntent?.text.trim().slice(0, 1200) : undefined
+          if (text) {
+            if (room.yieldedObservations) delete room.yieldedObservations[nextSpeaker.id]
+            submitMatchSpeech(game, nextSpeaker.id, text, now)
+            const utteranceId = randomUuid()
+            const durationMs = Math.min(5200, Math.max(2200, text.length * 38))
+            room.floor = {
+              status: 'speaking',
+              speakerId: nextSpeaker.id,
+              utteranceId,
+              caption: text,
             }
+            room.speechCounts[nextSpeaker.id] = (room.speechCounts[nextSpeaker.id] ?? 0) + 1
+            room.lastAgentSeatId = nextSpeaker.id
+            room.nextAgentAt = now + durationMs
+            room.revision += 1
+            changed = true
+          } else {
+            room.yieldedObservations ??= {}
+            room.yieldedObservations[nextSpeaker.id] = observation.observationVersion
+            room.nextAgentAt = now + 200
+            if (addedCall) room.revision += 1
+            changed = true
           }
         }
       }
@@ -595,10 +596,11 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
       if (!game || game.phase !== 'discussion') {
         throw new GameRuleError('WRONG_PHASE', 'You can only call the vote during discussion.')
       }
-      if (game.round === 0) {
-        if (member.id !== room.hostId) {
-          throw new GameRuleError('WRONG_PHASE', 'Only the host can start Night 1 during opening discussion.')
-        }
+      const actor = game.players.find((player) => player.id === member.id)
+      if (!actor?.alive) throw new GameRuleError('WRONG_PHASE', 'Only living players can call the vote during discussion.')
+      submitVoteCall(game, member.id)
+      if (hasVoteCallQuorum(game) && room.floor.status === 'idle' && !room.humanSpeakingIds.length) {
+        const enteringNight = game.round === 0
         advanceMatch(game, now)
         room.floor = { status: 'idle' }
         room.humanSpeakingIds = []
@@ -608,29 +610,10 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
         room.mafiaHumanCaptions = {}
         room.mafiaSpeechCounts = {}
         room.mafiaYieldedObservations = {}
-        room.mafiaNextAgentAt = now + 1200
+        room.mafiaNextAgentAt = enteringNight ? now + 1200 : now + 600
         room.nextAgentAt = now + 600
         room.speechCounts = {}
         room.yieldedObservations = {}
-      } else {
-        const actor = game.players.find((player) => player.id === member.id)
-        if (!actor?.alive) throw new GameRuleError('WRONG_PHASE', 'Only living players can call the vote during discussion.')
-        submitVoteCall(game, member.id)
-        if (hasVoteCallQuorum(game) && room.floor.status === 'idle' && !room.humanSpeakingIds.length) {
-          advanceMatch(game, now)
-          room.floor = { status: 'idle' }
-          room.humanSpeakingIds = []
-          room.humanCaptions = {}
-          room.mafiaFloor = { status: 'idle' }
-          room.mafiaHumanSpeakingIds = []
-          room.mafiaHumanCaptions = {}
-          room.mafiaSpeechCounts = {}
-          room.mafiaYieldedObservations = {}
-          room.mafiaNextAgentAt = now + 600
-          room.nextAgentAt = now + 600
-          room.speechCounts = {}
-          room.yieldedObservations = {}
-        }
       }
     } else if (command.type === 'vote' || command.type === 'night') {
       if (!view.self.capabilities[command.type]) throw new GameRuleError('ACTION_UNAVAILABLE', 'That action is not available now.')

@@ -164,8 +164,13 @@ export function voteCallQuorum(livingCount: number): number {
 }
 export function submitVoteCall(game: MultiplayerMatch, actorId: string): boolean {
   const actor = game.players.find(player => player.id === actorId)
-  if (!actor?.alive || game.phase !== 'discussion' || game.round < 1) {
-    throw new GameRuleError('WRONG_PHASE', 'Only living players can call the vote during Day discussion.')
+  if (!actor?.alive || game.phase !== 'discussion') {
+    throw new GameRuleError(
+      'WRONG_PHASE',
+      game.round === 0
+        ? 'Only living players can signal ready for Night 1 during opening discussion.'
+        : 'Only living players can call the vote during Day discussion.',
+    )
   }
   game.voteCalls ??= []
   if (game.voteCalls.includes(actorId)) return false
@@ -173,7 +178,7 @@ export function submitVoteCall(game: MultiplayerMatch, actorId: string): boolean
   return true
 }
 export function hasVoteCallQuorum(game: MultiplayerMatch): boolean {
-  if (game.phase !== 'discussion' || game.round < 1) return false
+  if (game.phase !== 'discussion') return false
   const living = game.players.filter(player => player.alive)
   if (!living.length) return false
   const calls = new Set(game.voteCalls ?? [])
@@ -267,7 +272,7 @@ export function advanceMatch(game: MultiplayerMatch, now: number) {
 }
 export function canAdvanceEarly(game: MultiplayerMatch) {
   if (game.phase === 'role-reveal') return game.players.every(player => game.acknowledged.includes(player.id))
-  if (game.phase === 'discussion' && game.round >= 1) return hasVoteCallQuorum(game)
+  if (game.phase === 'discussion') return hasVoteCallQuorum(game)
   if (game.phase === 'night') return game.players.filter(player => player.alive && player.role !== 'villager').every(player => player.id in game.nightActions)
   if (game.phase === 'vote') return game.players.filter(player => player.alive).every(player => player.id in game.ballots)
   return false

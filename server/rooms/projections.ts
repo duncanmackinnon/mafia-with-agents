@@ -64,7 +64,7 @@ export function projectRoom(room: StoredRoom, viewerId: string, now: number, voi
       humanCaptions: phase === 'discussion' && !room.suspendedAt ? Object.entries(room.humanCaptions ?? {}).map(([seatId, text]) => ({ seatId, text })) : [],
       votes: game?.revealedVotes.map(vote => ({ ...vote })) ?? [],
       voteSubmissionCount: phase === 'vote' ? Object.keys(game!.ballots).length : 0,
-      ...(phase === 'discussion' && game && game.round >= 1
+      ...(phase === 'discussion' && game
         ? {
             voteCallIds: [...(game.voteCalls ?? [])],
             voteCallQuorum: voteCallQuorum(game.players.filter(p => p.alive).length),

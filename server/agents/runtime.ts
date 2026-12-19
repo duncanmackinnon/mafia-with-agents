@@ -257,9 +257,10 @@ export class AgentRuntime {
         if (discussion) {
           let parsed: z.infer<typeof speechModelDecision>
           try { parsed = speechModelDecision.parse(JSON.parse(result)) } catch { return { failReason: 'parse-error' } }
+          const stmt = parsed.statement ?? undefined
           const readyToVote = publicDiscussion && (
-            (parsed.readyToVote === true && allowModelVoteCall(observation, memory))
-            || (parsed.action === 'pass' && isBeliefReadyToVote(observation, memory, true))
+            (parsed.readyToVote === true && allowModelVoteCall(observation, memory, stmt))
+            || isBeliefReadyToVote(observation, memory, parsed.action === 'pass', stmt)
           )
           decision = {
             ...decisionEnvelope(observation),

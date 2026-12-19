@@ -154,7 +154,7 @@ export function evaluateDiscussionEligibility(observation: AgentObservation, mem
     (q) => !q.answered && q.round === observation.round && q.toId === observation.seatId && livingIds.has(q.fromId) && !blockedPairIds.includes(q.fromId),
   )
 
-  const maxPerDay = memory.ledger?.rules.noInfoDayOne ? 2 : 4
+  const maxPerDay = observation.round === 0 ? 1 : memory.ledger?.rules.noInfoDayOne ? 2 : 3
   if (own.length >= maxPerDay && unansweredForSelf.length === 0) {
     return { eligible: false, reason: 'per-day-cap', blockedPairIds }
   }
@@ -168,12 +168,40 @@ export function evaluateDiscussionEligibility(observation: AgentObservation, mem
 
   if (unansweredForSelf.length > 0) return { eligible: true, reason: 'direct-question', blockedPairIds }
 
-  const relevant = meaningfulDiscussionEvents(observation, memory).filter(
-    (event) => event.sequence > last.sequence && (!event.speakerId || !blockedPairIds.includes(event.speakerId)),
+  // Once a seat has already spoken >= 2 times and publicly committed to a vote/abstain today,
+  // only wake it again for a living human speaking, a role/investigation claim, or a contradiction — not generic vote echoes.
+  const committedAlready = own.length >= 2 && hasPublicVoteCommitment(observation, memory)
+  const highPriorityIds = new Set(
+    memory.claims.filter((c) => c.kind === 'role' || c.kind === 'investigate' || c.kind === 'retract').map((c) => c.eventId),
   )
+  const relevant = meaningfulDiscussionEvents(observation, memory).filter((event) => {
+    if (event.sequence <= last.sequence) return false
+    if (event.speakerId && blockedPairIds.includes(event.speakerId)) return false
+    if (!committedAlready) return true
+    const isHuman = observation.players.some((player) => player.id === event.speakerId && player.isHuman)
+    return isHuman || highPriorityIds.has(event.id)
+  })
   if (relevant.length > 0) return { eligible: true, reason: 'new-evidence', blockedPairIds }
 
   return { eligible: false, reason: 'nothing-new', blockedPairIds }
+}
+
+const COMMITMENT_TEXT_RE = /\b(?:I(?:'m|’m| am) (?:voting|staying on|locking(?: in)?(?: on)?|committing to|moving my vote to|on|abstaining)|I (?:will |plan to |am going to )?(?:vote|abstain)|my vote (?:is|stays|remains)|I (?:support|favor) (?:eliminating|abstaining))\b/i
+
+export function hasPublicVoteCommitment(
+  observation: AgentObservation,
+  memory: SeatMemory,
+  extraStatement?: string,
+): boolean {
+  if (memory.commitments.some((c) => c.speakerId === observation.seatId && c.round === observation.round)) return true
+  const ownToday = observation.publicEvents.filter(
+    (event) => event.phase === 'discussion' && event.round === observation.round && event.kind === 'speech' && event.speakerId === observation.seatId,
+  )
+  const ownIds = new Set(ownToday.map((e) => e.id))
+  if (memory.claims.some((c) => c.speakerId === observation.seatId && (c.kind === 'vote' || c.kind === 'abstain') && ownIds.has(c.eventId))) return true
+  if (ownToday.some((e) => COMMITMENT_TEXT_RE.test(e.text))) return true
+  if (extraStatement && COMMITMENT_TEXT_RE.test(extraStatement)) return true
+  return false
 }
 
 function shouldYieldDiscussion(observation: AgentObservation, memory: SeatMemory) {
@@ -182,15 +210,17 @@ function shouldYieldDiscussion(observation: AgentObservation, memory: SeatMemory
 
 /**
  * Deterministic belief-readiness check (P2-3 Option A):
- * Returns true once this seat has enough converged belief state (or information saturation after yielding)
- * to add its vote toward the majority Call-the-Vote quorum without cutting discussion off prematurely.
+ * Returns true once this seat has enough converged belief state (public vote/abstain commitment,
+ * confirmed Sheriff check, belief separation, Round 0 greeting complete, or yielded saturation)
+ * to add its vote toward the majority Call-the-Vote / Begin-Night-1 quorum.
  */
 export function isBeliefReadyToVote(
   observation: AgentObservation,
   memory: SeatMemory,
   yielded = false,
+  pendingStatement?: string,
 ): boolean {
-  if (observation.phase !== 'discussion' || observation.round < 1 || isPrivateMafiaSpeech(observation)) return false
+  if (observation.phase !== 'discussion' || isPrivateMafiaSpeech(observation)) return false
   const living = observation.players.filter((player) => player.alive)
   const livingIds = new Set(living.map((player) => player.id))
   if (!livingIds.has(observation.seatId)) return false
@@ -198,18 +228,27 @@ export function isBeliefReadyToVote(
   const speechesToday = observation.publicEvents.filter(
     (event) => event.phase === 'discussion' && event.round === observation.round && event.kind === 'speech' && event.speakerId,
   )
-  const ownSpeechesToday = speechesToday.filter((event) => event.speakerId === observation.seatId).length
-  const distinctSpeakersToday = new Set(speechesToday.map((event) => event.speakerId)).size
+  const ownSpeechesToday = speechesToday.filter((event) => event.speakerId === observation.seatId).length + (pendingStatement ? 1 : 0)
+  const speakers = new Set(speechesToday.map((event) => event.speakerId))
+  if (pendingStatement) speakers.add(observation.seatId)
+  const distinctSpeakersToday = speakers.size
+  const totalSpeeches = speechesToday.length + (pendingStatement ? 1 : 0)
   if (ownSpeechesToday < 1) return false
 
   const unansweredForSelf = (memory.openQuestions ?? []).filter(
     (q) => !q.answered && q.round === observation.round && q.toId === observation.seatId && livingIds.has(q.fromId),
   )
-  if (unansweredForSelf.length > 0) return false
+  if (unansweredForSelf.length > 0 && !pendingStatement) return false
 
   const minSpeakers = Math.max(2, Math.ceil(living.length * 0.5))
   const minSpeeches = Math.max(3, Math.ceil(living.length * 0.6))
-  if (speechesToday.length < minSpeeches && distinctSpeakersToday < minSpeakers) return false
+
+  // Round 0 (opening talk before Night 1): ready once this seat has greeted and at least half the living table has spoken.
+  if (observation.round === 0) {
+    return distinctSpeakersToday >= minSpeakers || totalSpeeches >= living.length
+  }
+
+  if (totalSpeeches < minSpeeches && distinctSpeakersToday < minSpeakers) return false
 
   // 1. Sheriff holding a living confirmed Mafia (and already spoke today to present it).
   if (observation.ownKnowledge.role === 'sheriff'
@@ -217,14 +256,19 @@ export function isBeliefReadyToVote(
     return true
   }
 
-  // 2. Even-parity no-kill Day 1 with no contradictions once the table has chimed in.
+  // 2. Public vote or abstain commitment stated today once the table has had a round of discussion.
+  if (hasPublicVoteCommitment(observation, memory, pendingStatement) && distinctSpeakersToday >= minSpeakers) {
+    return true
+  }
+
+  // 3. Even-parity no-kill Day 1 with no contradictions once the table has chimed in.
   if (memory.ledger?.rules.abstainRecommendedIfNoInfo
     && !memory.contradictions.some((c) => livingIds.has(c.speakerId))
     && distinctSpeakersToday >= minSpeakers) {
     return true
   }
 
-  // 3. Belief convergence: top suspect stands clearly above prior or average belief entropy has tightened.
+  // 4. Belief convergence: top suspect stands clearly above prior or average belief entropy has tightened.
   const livingOthers = living.filter((p) => p.id !== observation.seatId)
   const probs = livingOthers.map((p) => probability(memory, p.id))
   if (probs.length >= 2) {
@@ -238,8 +282,8 @@ export function isBeliefReadyToVote(
     }
   }
 
-  // 4. Information saturation: seat has yielded (nothing new / hit per-day cap) after a round of table talk.
-  if (yielded && (speechesToday.length >= living.length || distinctSpeakersToday >= minSpeakers)) {
+  // 5. Information saturation: seat has yielded (nothing new / hit per-day cap) after a round of table talk.
+  if (yielded && (totalSpeeches >= living.length || distinctSpeakersToday >= minSpeakers)) {
     return true
   }
 
@@ -247,8 +291,8 @@ export function isBeliefReadyToVote(
 }
 
 /** Guards model-emitted readyToVote so a single early turn can't call the vote before the table speaks. */
-export function allowModelVoteCall(observation: AgentObservation, memory: SeatMemory): boolean {
-  if (observation.phase !== 'discussion' || observation.round < 1 || isPrivateMafiaSpeech(observation)) return false
+export function allowModelVoteCall(observation: AgentObservation, memory: SeatMemory, pendingStatement?: string): boolean {
+  if (observation.phase !== 'discussion' || isPrivateMafiaSpeech(observation)) return false
   const living = observation.players.filter((player) => player.alive)
   const livingIds = new Set(living.map((player) => player.id))
   const speechesToday = observation.publicEvents.filter(
@@ -257,8 +301,11 @@ export function allowModelVoteCall(observation: AgentObservation, memory: SeatMe
   const unansweredForSelf = (memory.openQuestions ?? []).filter(
     (q) => !q.answered && q.round === observation.round && q.toId === observation.seatId && livingIds.has(q.fromId),
   )
-  if (unansweredForSelf.length > 0) return false
-  return speechesToday.length >= Math.max(2, Math.floor(living.length * 0.5))
+  if (unansweredForSelf.length > 0 && !pendingStatement) return false
+  const speakers = new Set(speechesToday.map((event) => event.speakerId))
+  if (pendingStatement) speakers.add(observation.seatId)
+  const minSpeakers = Math.max(2, Math.floor(living.length * 0.5))
+  return speakers.size >= minSpeakers || speechesToday.length + (pendingStatement ? 1 : 0) >= Math.max(2, Math.ceil(living.length * 0.5))
 }
 
 function pickNonRepeating(

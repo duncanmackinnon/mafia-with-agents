@@ -24,7 +24,7 @@ afterEach(() => {
 })
 
 describe('local browser room coordinator', () => {
-  it('runs a full 6-seat game lifecycle locally without a remote coordinator', () => {
+  it('runs a full 6-seat game lifecycle locally without a remote coordinator', async () => {
     const created = createLocalRoom({
       name: 'Duncan',
       avatarId: 'cr1-433100',
@@ -73,12 +73,34 @@ describe('local browser room coordinator', () => {
     })
     expect(spoken.room.transcript.at(-1)?.text).toBe('Hello everyone before Night 1.')
 
-    const inNight = applyLocalRoomCommand(started.room.code, {
+    const called = applyLocalRoomCommand(started.room.code, {
       commandId: crypto.randomUUID(),
       gameId: started.room.gameId,
       phaseId: spoken.room.phaseId,
       type: 'advance',
     })
+    // Single player calling Begin Night 1 registers 1 of 4 toward majority quorum instead of unilaterally jumping to Night.
+    expect(called.room.phase).toBe('discussion')
+    expect(called.room.voteCallIds).toHaveLength(1)
+    expect(called.room.voteCallQuorum).toBe(4)
+
+    // After bots greet and reach majority ready, local coordinator smoothly advances to Night 1 well before the 60s timer.
+    vi.useFakeTimers()
+    let inNight = called
+    try {
+      const stop = subscribeLocalRoom(
+        started.room.code,
+        (snap) => { inNight = snap },
+        () => undefined,
+      )
+      try {
+        await vi.advanceTimersByTimeAsync(25_000)
+      } finally {
+        stop()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
     expect(inNight.room.phase).toBe('night')
     expect(inNight.room.round).toBe(1)
 
@@ -171,17 +193,6 @@ describe('local browser room coordinator', () => {
         phaseId: opening.room.phaseId,
         type: 'advance',
       }, 100_000)
-      expect(latest.room.phase).toBe('night')
-
-      if (latest.self.capabilities.night) {
-        latest = applyLocalRoomCommand(started.room.code, {
-          commandId: crypto.randomUUID(),
-          gameId: started.room.gameId,
-          phaseId: latest.room.phaseId,
-          type: 'night',
-          payload: { targetId: latest.self.legalTargetIds[0] },
-        }, 100_000)
-      }
 
       const stop = subscribeLocalRoom(
         started.room.code,
@@ -189,6 +200,19 @@ describe('local browser room coordinator', () => {
         () => undefined,
       )
       try {
+        // Bots greet and reach majority ready for Night 1 well before the 60s opening timer.
+        await vi.advanceTimersByTimeAsync(35_000)
+        expect(latest.room.phase).toBe('night')
+
+        if (latest.self.capabilities.night) {
+          latest = applyLocalRoomCommand(started.room.code, {
+            commandId: crypto.randomUUID(),
+            gameId: started.room.gameId,
+            phaseId: latest.room.phaseId,
+            type: 'night',
+            payload: { targetId: latest.self.legalTargetIds[0] },
+          }, Date.now())
+        }
         // Advance far less than the 45-second night timer; agents submit and night auto-advances to dawn.
         await vi.advanceTimersByTimeAsync(4_000)
         expect(latest.room.phase).toBe('dawn')

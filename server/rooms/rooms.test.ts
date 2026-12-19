@@ -719,10 +719,12 @@ describe('private room service', () => {
     expect(calledSeats).toHaveLength(6)
     expect(f.errors).toEqual([])
   })
-  it('opens pre-night talking with voice permissions and agent speech before Night 1, then lets the host start Night 1', async () => {
+  it('opens pre-night talking with voice permissions and agent speech before Night 1, then advances on majority ready quorum', async () => {
     const mediaUpdates: { phaseId: string; publishSeatIds: string[]; stopped: boolean }[] = []
+    const speeches: RoomSpeech[] = []
     const f = await fixture({
       voiceAvailable: true,
+      onSpeech: (speech) => { speeches.push(speech) },
       onMediaPermissions: (event) => { mediaUpdates.push({ phaseId: event.phaseId, publishSeatIds: event.publishSeatIds, stopped: event.stopped }) },
     })
     const bob = await f.join()
@@ -753,8 +755,25 @@ describe('private room service', () => {
     expect(current.floor.status).toBe('preparing')
     expect(current.floor.speakerId).toMatch(/^agent-/)
 
-    expect((await f.command(bob, { type: 'advance' })).status).toBe(409)
+    // Neither guest nor host can unilaterally end Round 0; both add toward majority quorum (4 of 6).
+    expect((await f.command(bob, { type: 'advance' })).status).toBe(200)
     expect((await f.command(f.first, { type: 'advance' })).status).toBe(200)
+    current = (await f.store.read(room.code))!
+    expect(current.game!.phase).toBe('discussion')
+    expect(current.game!.round).toBe(0)
+    expect(current.game!.voteCalls).toHaveLength(2)
+
+    // Complete first bot speech and let a majority of living seats signal ready -> advances cleanly to Night 1.
+    const openingSpeech = speeches[0]
+    expect(await f.service.handleVoiceEvent({ ...openingSpeech, type: 'playback-started' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...openingSpeech, type: 'playback-ended', text: openingSpeech.text })).toBe(true)
+    await f.store.transaction(room.code, (r) => {
+      const g = r.game!
+      const extraBots = g.players.filter((p) => !p.isHuman && !(g.voteCalls ?? []).includes(p.id)).slice(0, 2)
+      g.voteCalls = [...(g.voteCalls ?? []), ...extraBots.map((p) => p.id)]
+    })
+    f.setTime(f.now() + 2000)
+    await f.service.tick(); await flush()
     current = (await f.store.read(room.code))!
     expect(current.game!.phase).toBe('night')
     expect(current.game!.round).toBe(1)
