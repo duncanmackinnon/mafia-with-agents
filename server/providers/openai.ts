@@ -32,7 +32,22 @@ export interface LanguageModelProvider {
 }
 
 export class ProviderGenerationError extends Error {
-  constructor(message: string, readonly usage?: TokenUsage) { super(message); this.name = 'ProviderGenerationError' }
+  constructor(message: string, readonly usage?: TokenUsage, readonly fatalBillingOrAuth = false) { super(message); this.name = 'ProviderGenerationError' }
+}
+
+const FATAL_PROVIDER_ERROR_CODES = new Set([
+  'credit_balance_exhausted',
+  'insufficient_quota',
+  'billing_hard_limit_reached',
+  'invalid_api_key',
+  'account_deactivated',
+])
+
+function isFatalBillingOrAuthPayload(payload: unknown): boolean {
+  const root = record(payload)
+  const err = record(root.error)
+  const codes = [root.code, root.type, err.code, err.type].filter((v): v is string => typeof v === 'string')
+  return codes.some((code) => FATAL_PROVIDER_ERROR_CODES.has(code))
 }
 
 /** Checked 2026-09-13, standard short-context USD rates; no cache hit assumed. */
@@ -137,7 +152,9 @@ export async function readResponseStream(response: Response, onText?: (text: str
       final = parseResponse(event.response)
       if (!final.text) final.text = text
     }
-    if (event.type === 'error') throw new ProviderGenerationError('Provider reported a generation error.')
+    if (event.type === 'error') {
+      throw new ProviderGenerationError('Provider reported a generation error.', undefined, isFatalBillingOrAuthPayload(event))
+    }
   }
   try {
     while (true) {
@@ -174,8 +191,12 @@ export function createOpenAIProvider(options: { apiKey: string; fetch?: typeof f
         signal: request.signal,
       })
       if (!response.ok) {
-        // Never echo provider error bodies: they can include request content.
-        throw new ProviderGenerationError(`The model service returned HTTP ${response.status}.`)
+        // Inspect only allowlisted billing/auth error codes; never echo provider error bodies.
+        let fatal = response.status === 401 || response.status === 403
+        if (!fatal && response.status === 429) {
+          try { fatal = isFatalBillingOrAuthPayload(JSON.parse(await response.text())) } catch { /* ignore non-JSON body */ }
+        }
+        throw new ProviderGenerationError(`The model service returned HTTP ${response.status}.`, undefined, fatal)
       }
       if (request.stream) return readResponseStream(response, request.onText)
       return parseResponse(await response.json())

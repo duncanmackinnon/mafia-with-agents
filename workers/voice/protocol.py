@@ -1,5 +1,21 @@
 """Pure media state helpers, deliberately independent of game secrets/providers."""
+from array import array
 from dataclasses import dataclass
+import math
+import sys
+
+
+def frame_rms(pcm: bytes) -> float:
+    """Return root-mean-square amplitude of a 16-bit signed little-endian PCM frame."""
+    if len(pcm) < 2:
+        return 0.0
+    samples = array('h')
+    samples.frombytes(pcm[:len(pcm) - (len(pcm) % 2)])
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
 
 
 @dataclass
@@ -43,7 +59,7 @@ class PlaybackWatermark:
 
 class VoiceActivity:
     """Debounce a frame-level speech classifier; preserve overlapping identities."""
-    def __init__(self, start_frames=2, end_frames=14):
+    def __init__(self, start_frames=5, end_frames=12):
         self.start_frames, self.end_frames = start_frames, end_frames
         self.voiced = self.quiet = 0
         self.speaking = False

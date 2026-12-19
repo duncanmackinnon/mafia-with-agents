@@ -5,7 +5,7 @@ import { createBudgetState, GameBudget, localCostLedger } from './budget.js'
 import { AgentRuntime } from './runtime.js'
 import { deterministicDecision, validateDecision } from './policy.js'
 import { WorkPool } from './scheduler.js'
-import type { GenerationRequest, GenerationResult, LanguageModelProvider } from '../providers/openai.js'
+import { ProviderGenerationError, type GenerationRequest, type GenerationResult, type LanguageModelProvider } from '../providers/openai.js'
 
 function modelResult(observation: AgentObservation, targetId = observation.players[2].id): GenerationResult {
   return { status: 'completed', usage: { inputTokens: 100, outputTokens: 80, cachedInputTokens: 0 }, text: JSON.stringify({ action: observation.phase === 'night' ? 'night' : 'vote', targetId, statement: null, claimKind: null, evidenceIds: [], beliefs: [], reason: 'Choose the legal tactical target.' }) }
@@ -241,5 +241,17 @@ describe('scoped agent runtime', () => {
     controller.abort(); blocker.resolve()
     await Promise.all([running, low, high, assertion])
     expect(order).toEqual(['speech', 'background'])
+  })
+  it('degrades visibly and falls back to deterministic speech on fatal billing/auth error instead of freezing silently', async () => {
+    const observation = discussion(makeObservation())
+    const status = vi.fn()
+    const runtime = new AgentRuntime({
+      provider: { generate: async () => { throw new ProviderGenerationError('The model service returned HTTP 429.', undefined, true) } },
+      onStatus: status,
+    })
+    const decision = await runtime.decide(observation)
+    expect(status).toHaveBeenCalledWith(observation.gameId, expect.objectContaining({ mode: 'text', reason: expect.stringContaining('free text bots') }))
+    expect(decision.action.type).toBe('speak')
+    expect(decision.source).toBe('deterministic')
   })
 })

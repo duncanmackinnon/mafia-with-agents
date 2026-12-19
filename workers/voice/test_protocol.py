@@ -1,5 +1,6 @@
+import struct
 import unittest
-from protocol import PlaybackWatermark, SpeechGate, VoiceActivity, completed_text
+from protocol import PlaybackWatermark, SpeechGate, VoiceActivity, completed_text, frame_rms
 
 
 class ProtocolTests(unittest.TestCase):
@@ -44,6 +45,21 @@ class ProtocolTests(unittest.TestCase):
     def test_alignment_cannot_skip_an_unplayed_character_or_substitute_new_words(self):
         self.assertEqual(completed_text('ABC', 0.2, [(0.1, 'A'), (0.4, 'B'), (0.1, 'C')]), 'A')
         self.assertEqual(completed_text('I am uncertain.', 10, [(0.1, 'I'), (0.2, ' '), (0.3, 'k')]), 'I')
+
+    def test_frame_rms_distinguishes_quiet_noise_from_speech_and_default_debounce_ignores_blips(self):
+        quiet = struct.pack('<480h', *([120] * 480))
+        speech = struct.pack('<480h', *([2400] * 480))
+        self.assertLess(frame_rms(quiet), 550)
+        self.assertGreater(frame_rms(speech), 1000)
+        vad = VoiceActivity()
+        # Brief 3-frame (90 ms) blip must NOT trigger human-speaking
+        for _ in range(3):
+            self.assertIsNone(vad.push(True))
+        self.assertFalse(vad.speaking)
+        # Sustained 5-frame (150 ms) speech DOES trigger human-speaking
+        self.assertIsNone(vad.push(True))
+        self.assertTrue(vad.push(True))
+        self.assertTrue(vad.speaking)
 
 
 if __name__ == '__main__':

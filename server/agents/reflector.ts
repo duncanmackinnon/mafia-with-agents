@@ -328,7 +328,7 @@ export class PhaseReflector {
     if (!reservation) return
 
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error('reflection timeout')), 12_000)
+    const timer = setTimeout(() => controller.abort(new Error('reflection timeout')), 20_000)
     timer.unref?.()
     let dispatched = false
     try {

@@ -94,6 +94,7 @@ export class AgentRuntime {
   private readonly discussionPlans = new Map<string, string>()
   private readonly extractor = new PublicSignalExtractor()
   private readonly reflector = new PhaseReflector()
+  private readonly consecutiveProviderFailures = new Map<string, number>()
 
   constructor(private readonly options: AgentRuntimeOptions = {}) {
     this.now = options.now ?? Date.now
@@ -130,9 +131,9 @@ export class AgentRuntime {
     if (observation.deadline !== null && this.now() >= observation.deadline) throw new StaleAgentWorkError()
   }
 
-  private degrade(gameId: string) {
+  private degrade(gameId: string, reason = FREE_TEXT_NOTICE) {
     this.budgetTextGames.add(gameId)
-    this.options.onStatus?.(gameId, { mode: 'text', reason: FREE_TEXT_NOTICE })
+    this.options.onStatus?.(gameId, { mode: 'text', reason })
   }
 
   decide(observation: AgentObservation, options: AgentWorkOptions = {}): Promise<AgentDecision> {
@@ -287,8 +288,9 @@ export class AgentRuntime {
       }
 
       if (!outcome.decision) {
-        // C3-5 Option A: silent logged pass on transient live discussion failures; deterministic fallback for Vote/Night/offline.
-        if (publicDiscussion) return silentLiveFallback(outcome.failReason ?? 'unknown')
+        // C3-5 Option A: silent logged pass on transient live discussion failures; if the game just
+        // degraded (e.g. fatal billing/auth error or outage), continue immediately with deterministic speech.
+        if (publicDiscussion && !this.budgetTextGames.has(observation.gameId)) return silentLiveFallback(outcome.failReason ?? 'unknown')
         return baseline
       }
 
@@ -332,6 +334,7 @@ export class AgentRuntime {
       await this.current(observation, work, timeout.controller.signal)
       dispatched = true
       const result = await this.options.provider!.generate({ ...request, signal: timeout.controller.signal })
+      this.consecutiveProviderFailures.delete(observation.gameId)
       if (result.usage) await this.costLedger.settle(reservation.id, usageCostMicros(request.model, result.usage))
       else await this.costLedger.markUnknown(reservation.id)
       await this.persist()
@@ -342,6 +345,14 @@ export class AgentRuntime {
       if (!dispatched) await this.costLedger.releaseUndispatched(reservation.id)
       else if (error instanceof ProviderGenerationError && error.usage) await this.costLedger.settle(reservation.id, usageCostMicros(request.model, error.usage))
       else await this.costLedger.markUnknown(reservation.id)
+      if (dispatched && !signal.aborted && !(error instanceof StaleAgentWorkError)) {
+        const fatal = error instanceof ProviderGenerationError && error.fatalBillingOrAuth
+        const streak = (this.consecutiveProviderFailures.get(observation.gameId) ?? 0) + 1
+        this.consecutiveProviderFailures.set(observation.gameId, streak)
+        if (fatal || streak >= 3) {
+          this.degrade(observation.gameId, 'AI model credits or service unavailable — continuing with free text bots.')
+        }
+      }
       await this.persist()
       this.options.onMetric?.({ gameId: observation.gameId, seatId: observation.seatId, stage: purpose, elapsedMs: this.now() - startedAt, outcome: 'failed' })
       if (signal.aborted) throw signal.reason
@@ -432,6 +443,7 @@ export class AgentRuntime {
     for (const [key, memory] of this.memories) if (memory.gameId === gameId) this.memories.delete(key)
     for (const [key, entry] of this.completed) if (entry.decision.gameId === gameId) this.completed.delete(key)
     this.budgetTextGames.delete(gameId)
+    this.consecutiveProviderFailures.delete(gameId)
     this.extractor.forgetGame(gameId)
     this.reflector.forgetGame(gameId)
     for (const key of this.discussionPlans.keys()) if (key.startsWith(`${gameId}:`)) this.discussionPlans.delete(key)

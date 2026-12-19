@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createOpenAIProvider, inputTokenUpperBound, readResponseStream, reservationCostMicros, responseBody, responseUsage, usageCostMicros, type GenerationRequest } from './openai.js'
+import { createOpenAIProvider, inputTokenUpperBound, ProviderGenerationError, readResponseStream, reservationCostMicros, responseBody, responseUsage, usageCostMicros, type GenerationRequest } from './openai.js'
 
 const request: GenerationRequest = { model: 'gpt-5.6-luna', effort: 'none', instructions: 'Use only public facts.', input: { text: 'Hello' }, maxOutputTokens: 128 }
 const output = (text: string, status = 'completed') => ({ id: 'r1', status, output: [{ type: 'message', content: [{ type: 'output_text', text }] }], usage: { input_tokens: 100, output_tokens: 25, input_tokens_details: { cached_tokens: 20 } } })
@@ -57,6 +57,16 @@ describe('OpenAI Responses adapter without live requests', () => {
     const provider = createOpenAIProvider({ apiKey: 'test-only', fetch: fetcher })
     await expect(provider.generate(request)).rejects.toThrow('HTTP 429')
     expect(fetcher).toHaveBeenCalledOnce()
+  })
+  it('flags fatal billing or auth errors (credit_balance_exhausted) without echoing provider body text', async () => {
+    const body = JSON.stringify({ error: { code: 'credit_balance_exhausted', type: 'insufficient_quota', message: 'PRIVATE-BILLING-MSG' } })
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { status: 429 }))
+    const provider = createOpenAIProvider({ apiKey: 'test-only', fetch: fetcher })
+    let caught: unknown
+    try { await provider.generate(request) } catch (err) { caught = err }
+    expect(caught).toBeInstanceOf(ProviderGenerationError)
+    expect((caught as ProviderGenerationError).fatalBillingOrAuth).toBe(true)
+    expect((caught as Error).message).not.toContain('PRIVATE-BILLING-MSG')
   })
   it('does not dispatch an already cancelled request', async () => {
     const fetcher = vi.fn<typeof fetch>()

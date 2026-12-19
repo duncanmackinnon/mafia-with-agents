@@ -13,7 +13,7 @@ import websockets
 import webrtcvad
 from dotenv import load_dotenv
 from livekit import rtc
-from protocol import PlaybackWatermark, SpeechGate, VoiceActivity, completed_text
+from protocol import PlaybackWatermark, SpeechGate, VoiceActivity, completed_text, frame_rms
 from connections import VoiceConnections
 
 load_dotenv()
@@ -22,6 +22,9 @@ STT_RENEW_AFTER_SECONDS = 6
 STT_RECONNECT_DELAY_SECONDS = 0.25
 TTS_RECEIVE_TIMEOUT_SECONDS = 10
 TTS_RETRY_DELAY_SECONDS = 0.45
+VAD_MODE = max(0, min(3, int(os.environ.get('VOICE_VAD_MODE', '3'))))
+VAD_MIN_RMS = max(0, int(os.environ.get('VOICE_VAD_MIN_RMS', '550')))
+VAD_PLAYBACK_MULTIPLIER = float(os.environ.get('VOICE_VAD_PLAYBACK_MULTIPLIER', '1.8'))
 
 
 class Controller:
@@ -247,7 +250,7 @@ class VoiceRoom:
     async def transcribe(self, seat, track, phase_id):
         lease = None
         dispatched = False
-        vad = webrtcvad.Vad(2)
+        vad = webrtcvad.Vad(VAD_MODE)
         activity = VoiceActivity()
         key = os.environ['ELEVENLABS_API_KEY']
         endpoint = 'wss://api.elevenlabs.io/v1/speech-to-text/realtime?' + urlencode({
@@ -325,7 +328,10 @@ class VoiceRoom:
                                     break
                                 pcm = bytes(frame_event.frame.data)
                                 if len(pcm) == 960:
-                                    change = activity.push(vad.is_speech(pcm, 16000))
+                                    agent_playing = bool(self.speech_task and not self.speech_task.done())
+                                    min_rms = VAD_MIN_RMS * VAD_PLAYBACK_MULTIPLIER if agent_playing else VAD_MIN_RMS
+                                    voiced = frame_rms(pcm) >= min_rms and vad.is_speech(pcm, 16000)
+                                    change = activity.push(voiced)
                                     if change is not None:
                                         await self.event('human-speaking', phase_id, seatId=seat, speaking=change)
                                 await speech.send(json.dumps({'message_type': 'input_audio_chunk',
