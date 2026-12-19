@@ -12,7 +12,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 async function until(predicate: () => boolean) { for (let attempt = 0; attempt < 500 && !predicate(); attempt++) await pause(2); expect(predicate()).toBe(true) }
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>((yes) => { resolve = yes }); return { promise, resolve } }
 
-async function fixture(options: Partial<VoiceBridgeOptions> = {}, connect = true) {
+async function fixture(options: Partial<VoiceBridgeOptions> = {}, connect = true, workerAuthExtra: Record<string, unknown> = { channels: true }) {
   const snapshot = {
     room: { id: 'room', gameId: 'game', phaseId: 'discussion-1', phase: 'discussion', budget: { mode: 'enhanced' }, voice: { enabled: true }, seats: [
       { id: 'alice', isHuman: true, alive: true, controller: 'human' }, { id: 'bob', isHuman: true, alive: true, controller: 'human' }, { id: 'dead', isHuman: true, alive: false, controller: 'human' },
@@ -41,7 +41,7 @@ async function fixture(options: Partial<VoiceBridgeOptions> = {}, connect = true
     peer = new WebSocket(`${base.replace('http', 'ws')}/api/voice/worker/socket`)
     peer.on('message', (raw) => messages.push(JSON.parse(String(raw))))
     await new Promise<void>((resolve, reject) => { peer!.once('open', resolve); peer!.once('error', reject) })
-    peer.send(JSON.stringify({ type: 'auth', secret: 'test-worker-secret-32-characters-long' }))
+    peer.send(JSON.stringify({ type: 'auth', secret: 'test-worker-secret-32-characters-long', ...workerAuthExtra }))
     await until(() => messages.some((message) => message.type === 'ready'))
   }
   const send = (message: Message) => peer!.send(JSON.stringify({ code: 'ROOM', gameId: 'game', phaseId: 'discussion-1', ...message }))
@@ -268,5 +268,72 @@ describe('shared voice bridge with local sockets and no provider calls', () => {
     await until(() => messages.some((message) => message.type === 'room.stop' && message.channel === 'mafia'))
     expect(client.deleteRoom).toHaveBeenCalledWith('mafia-room-game-mafia-game_3')
     expect(client.deleteRoom).not.toHaveBeenCalledWith('mafia-room-game')
+  })
+
+  it('keeps public Day 1 voice alive when deleting an already-closed Mafia room returns 404 or Mafia worker fails', async () => {
+    const { join, host, bridge, client, messages, send, snapshot } = await fixture()
+    await join()
+    await until(() => messages.some((message) => message.type === 'room.start' && message.channel === 'public'))
+
+    snapshot.room.phase = 'night'
+    snapshot.room.phaseId = 'game:3'
+    snapshot.self = {
+      seatId: 'alice', role: 'mafia', teammates: [{ id: 'bot-mafia', name: 'Mara' }], investigations: [],
+      legalTargetIds: ['bob'], submitted: false, roleAcknowledged: true, mafiaMessages: [],
+      capabilities: { ready: false, start: false, acknowledge: false, speak: false, vote: false, night: true, mafiaChat: true, rematch: false },
+    }
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:3', publishSeatIds: [], mafiaPublishSeatIds: ['alice'] })
+    await until(() => messages.some((message) => message.type === 'room.start' && message.channel === 'mafia'))
+
+    // Simulate LiveKit returning 404 because the empty Mafia room was already closed before deleteRoom ran.
+    client.deleteRoom.mockRejectedValueOnce({ code: 'not_found', status: 404 })
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:4', publishSeatIds: [], mafiaPublishSeatIds: [] })
+    expect(host.degradeRoom).not.toHaveBeenCalled()
+
+    // Day 1 Discussion still routes public permissions and agent speech normally.
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:5', publishSeatIds: ['alice', 'bob'], mafiaPublishSeatIds: [] })
+    await bridge.onSpeech({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:5', utteranceId: 'day1-line', seatId: 'bot', text: 'Day one begins.', voiceId: 'testvoice' })
+    await until(() => messages.some((message) => message.type === 'speak' && message.phaseId === 'game:5' && message.channel === 'public'))
+
+    // A Mafia worker failure on Night 2 isolates to the Mafia channel and does not degrade the public room.
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:6', publishSeatIds: [], mafiaPublishSeatIds: ['alice'] })
+    await until(() => messages.some((message) => message.type === 'room.start' && message.channel === 'mafia' && message.phaseId === 'game:6'))
+    client.deleteRoom.mockRejectedValueOnce({ code: 'not_found', status: 404 })
+    send({ type: 'failure', channel: 'mafia', phaseId: 'game:6' })
+    await until(() => messages.some((message) => message.type === 'room.stop' && message.channel === 'mafia' && messages.filter((m) => m.type === 'room.stop' && m.channel === 'mafia').length === 2))
+    expect(host.degradeRoom).not.toHaveBeenCalled()
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:7', publishSeatIds: ['alice'], mafiaPublishSeatIds: [] })
+    await bridge.onSpeech({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:7', utteranceId: 'day2-line', seatId: 'bot', text: 'Still speaking on Day two.', voiceId: 'testvoice' })
+    await until(() => messages.some((message) => message.type === 'speak' && message.phaseId === 'game:7' && message.channel === 'public'))
+  })
+
+  it('protects the public channel across Night 1 when connected to a legacy single-channel voice worker', async () => {
+    const { join, host, bridge, messages, snapshot } = await fixture({}, true, {})
+    await join()
+    await until(() => messages.some((message) => message.type === 'room.start' && message.channel === 'public'))
+
+    snapshot.room.phase = 'night'
+    snapshot.room.phaseId = 'game:3'
+    snapshot.self = {
+      seatId: 'alice', role: 'mafia', teammates: [{ id: 'bot-mafia', name: 'Mara' }], investigations: [],
+      legalTargetIds: ['bob'], submitted: false, roleAcknowledged: true, mafiaMessages: [],
+      capabilities: { ready: false, start: false, acknowledge: false, speak: false, vote: false, night: true, mafiaChat: true, rematch: false },
+    }
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:3', publishSeatIds: [], mafiaPublishSeatIds: ['alice'] })
+    expect((await join('ROOM', { channel: 'mafia' })).status).toBe(200)
+
+    // Legacy worker never receives channel:'mafia' room.start/room.stop/cancel that would overwrite its public room.
+    await bridge.onSpeech({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:3', utteranceId: 'mafia-text-fallback', seatId: 'bot-mafia', text: 'Let us target Bob.', voiceId: 'testvoice', channel: 'mafia' })
+    expect(host.handleVoiceEvent).toHaveBeenCalledWith(expect.objectContaining({ utteranceId: 'mafia-text-fallback', type: 'playback-ended', text: 'Let us target Bob.' }))
+    bridge.onSpeechCancelled({ code: 'ROOM', utteranceId: 'mafia-text-fallback', channel: 'mafia' })
+
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:4', publishSeatIds: [], mafiaPublishSeatIds: [] })
+    await bridge.onMediaPermissions({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:5', publishSeatIds: ['alice', 'bob'], mafiaPublishSeatIds: [] })
+    await bridge.onSpeech({ code: 'ROOM', roomId: 'room', gameId: 'game', phaseId: 'game:5', utteranceId: 'day1-public', seatId: 'bot', text: 'Day one public voice.', voiceId: 'testvoice' })
+    await until(() => messages.some((message) => message.type === 'speak' && message.utteranceId === 'day1-public'))
+
+    expect(messages.some((message) => message.channel === 'mafia')).toBe(false)
+    expect(messages.some((message) => message.type === 'room.stop')).toBe(false)
+    expect(host.degradeRoom).not.toHaveBeenCalled()
   })
 })

@@ -323,7 +323,7 @@ function AudioControls({ audio, localRoom, micAllowed, privateChannel = false, o
   const press = () => { void Promise.resolve(onPushToTalk(true)).catch(() => undefined) }
   const release = useCallback(() => { void Promise.resolve(onPushToTalk(false)).catch(() => undefined) }, [onPushToTalk])
   const usesPushToTalk = !localRoom && audio.pushToTalk
-  const onExpectedChannel = !privateChannel || localRoom || audio.channel === 'mafia'
+  const onExpectedChannel = localRoom || (privateChannel ? audio.channel === 'mafia' : audio.channel !== 'mafia')
   useEffect(() => {
     if (!usesPushToTalk) return
     window.addEventListener('blur', release)

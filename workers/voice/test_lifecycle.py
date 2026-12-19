@@ -204,3 +204,59 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(('ROOM', 'mafia'), controller.rooms)
             self.assertEqual(controller.rooms[('ROOM', 'public')].channel, 'public')
             await controller.close()
+
+    async def test_muted_seat_reactivates_when_republishing_fresh_unmuted_track_after_night(self):
+        handlers = {}
+        def on(name):
+            def register(fn):
+                handlers[name] = fn
+                return fn
+            return register
+        self.native_room.on = on
+        self.native_room.connect = AsyncMock()
+        self.native_room.local_participant = SimpleNamespace(publish_track=AsyncMock())
+        activated = []
+        async def fake_transcribe(seat, track, phase_id):
+            activated.append((seat, track, phase_id))
+            await asyncio.Future()
+
+        room = main.VoiceRoom(self.controller, {
+            'code': 'ROOM', 'gameId': 'game', 'phaseId': 'opening', 'url': 'wss://example.invalid', 'token': 'tok',
+            'allowedSeatIds': ['alice'], 'leaseUntil': time.time() * 1000 + 60000,
+        })
+        try:
+            with patch.object(main.rtc.LocalAudioTrack, 'create_audio_track', return_value=object()), \
+                 patch.object(room, 'transcribe', side_effect=fake_transcribe):
+                await room.start()
+                alice = SimpleNamespace(identity='alice')
+                track1 = SimpleNamespace(kind=main.rtc.TrackKind.KIND_AUDIO)
+                pub1 = SimpleNamespace(kind=main.rtc.TrackKind.KIND_AUDIO, muted=False)
+                handlers['track_subscribed'](track1, pub1, alice)
+                await asyncio.sleep(0)
+                self.assertEqual(len(activated), 1)
+
+                # Night 1: browser mutes mic, then LiveKit unpublishes track or user leaves public room.
+                handlers['track_muted'](alice, pub1)
+                self.assertIn('alice', room.muted)
+                handlers['track_unsubscribed'](track1, pub1, alice)
+                self.assertNotIn('alice', room.muted)
+                await room.permissions({'phaseId': 'night-1', 'allowedSeatIds': []})
+
+                # Also verify a seat left in self.muted is cleared when a fresh unmuted track subscribes.
+                room.muted.add('alice')
+                await room.permissions({'phaseId': 'day-1', 'allowedSeatIds': ['alice']})
+                track2 = SimpleNamespace(kind=main.rtc.TrackKind.KIND_AUDIO)
+                pub2 = SimpleNamespace(kind=main.rtc.TrackKind.KIND_AUDIO, muted=False)
+                handlers['track_subscribed'](track2, pub2, alice)
+                await asyncio.sleep(0)
+                self.assertNotIn('alice', room.muted)
+                self.assertEqual(len(activated), 2)
+                self.assertEqual(activated[-1], ('alice', track2, 'day-1'))
+
+                # Participant disconnect clears muted state as well.
+                handlers['track_muted'](alice, pub2)
+                self.assertIn('alice', room.muted)
+                handlers['participant_disconnected'](alice)
+                self.assertNotIn('alice', room.muted)
+        finally:
+            await room.close()

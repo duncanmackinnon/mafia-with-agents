@@ -166,18 +166,35 @@ class VoiceRoom:
             self.tracks[seat] = track
             if publication.muted:
                 self.muted.add(seat)
+            else:
+                self.muted.discard(seat)
             self.activate(seat)
 
         @self.room.on('track_unsubscribed')
         def unsubscribed(track, publication, participant):
+            if track.kind != rtc.TrackKind.KIND_AUDIO:
+                return
+            seat = participant.identity
+            if self.tracks.get(seat) is track:
+                self.tracks.pop(seat, None)
+                self.muted.discard(seat)
+                task = self.streams.pop(seat, None)
+                if task:
+                    task.cancel()
+
+        @self.room.on('participant_disconnected')
+        def disconnected(participant):
             seat = participant.identity
             self.tracks.pop(seat, None)
+            self.muted.discard(seat)
             task = self.streams.pop(seat, None)
             if task:
                 task.cancel()
 
         @self.room.on('track_muted')
         def muted(participant, publication):
+            if getattr(publication, 'kind', rtc.TrackKind.KIND_AUDIO) != rtc.TrackKind.KIND_AUDIO:
+                return
             seat = participant.identity
             self.muted.add(seat)
             task = self.streams.pop(seat, None)
@@ -186,6 +203,8 @@ class VoiceRoom:
 
         @self.room.on('track_unmuted')
         def unmuted(participant, publication):
+            if getattr(publication, 'kind', rtc.TrackKind.KIND_AUDIO) != rtc.TrackKind.KIND_AUDIO:
+                return
             self.muted.discard(participant.identity)
             self.activate(participant.identity)
 
@@ -431,7 +450,7 @@ async def main():
         try:
             async with websockets.connect(url, max_size=1_048_576, ping_interval=15, ping_timeout=10) as socket:
                 controller = Controller(socket)
-                await controller.send({'type': 'auth', 'secret': secret})
+                await controller.send({'type': 'auth', 'secret': secret, 'channels': True})
                 await controller.run()
         except Exception:
             LOG.warning('Coordinator connection unavailable; audio is stopped while reconnecting.')

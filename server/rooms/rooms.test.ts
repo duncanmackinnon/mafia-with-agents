@@ -899,6 +899,37 @@ describe('private room service', () => {
     expect(after.game!.nightActions[started.game!.players[2].id]).toBe(sheriffTarget.id)
     expect(after.game!.phase).toBe('dawn')
     expect(mediaUpdates.at(-1)?.mafiaPublishSeatIds).toEqual([])
+
+    // Advancing past Dawn into Day 1 Discussion restores public microphones for living humans and resumes AI agent speech.
+    f.setTime(after.game!.deadline! + 100)
+    await f.service.tick(); await flush()
+    const day1 = (await f.store.read(started.code))!
+    expect(day1.game!.phase).toBe('discussion')
+    expect(day1.game!.round).toBe(1)
+    expect(mediaUpdates.at(-1)).toMatchObject({
+      phaseId: day1.game!.phaseId,
+      publishSeatIds: [f.first.snapshot.self.seatId, bob.snapshot.self.seatId],
+      mafiaPublishSeatIds: [],
+      stopped: false,
+    })
+
+    // Human speech on Day 1 is accepted on the public channel.
+    const day1HumanScope = { code: started.code, gameId: started.game!.id, phaseId: day1.game!.phaseId, seatId: f.first.snapshot.self.seatId }
+    expect(await f.service.handleVoiceEvent({ ...day1HumanScope, type: 'human-speaking', speaking: true })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...day1HumanScope, type: 'human-transcript', text: 'Tough break overnight. Any leads?' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...day1HumanScope, type: 'human-speaking', speaking: false })).toBe(true)
+
+    // AI agents promptly speak on Day 1 Discussion over the public voice channel.
+    f.setTime(f.now() + 1000)
+    await f.service.tick(); await flush()
+    const day1Speech = speeches.find((item) => item.phaseId === day1.game!.phaseId)
+    expect(day1Speech).toBeDefined()
+    expect(day1Speech!.channel ?? 'public').toBe('public')
+    expect(await f.service.handleVoiceEvent({ ...day1Speech!, type: 'playback-started' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...day1Speech!, type: 'playback-ended', text: day1Speech!.text })).toBe(true)
+    await f.refresh(f.first); await f.refresh(bob)
+    expect(bob.snapshot.room.transcript.some((event) => event.text === 'Tough break overnight. Any leads?')).toBe(true)
+    expect(bob.snapshot.room.transcript.some((event) => event.text === day1Speech!.text)).toBe(true)
     expect(f.errors).toEqual([])
   })
 })

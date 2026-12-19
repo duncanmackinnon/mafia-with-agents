@@ -56,10 +56,12 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
   const attachments: { server: Server; sockets: WebSocketServer; upgrade: Parameters<Server['on']>[1] }[] = []
   let host: VoiceHost | undefined
   let worker: WebSocket | undefined
+  let workerSupportsChannels = false
   let closed = false
   let lastPong = Date.now()
   const send = (value: unknown) => { if (worker?.readyState === WebSocket.OPEN) { worker.send(JSON.stringify(value)); return true } return false }
   const available = () => !closed && configured && worker?.readyState === WebSocket.OPEN
+  const workerAcceptsChannel = (channel: VoiceChannel) => channel === 'public' || workerSupportsChannels
   const participantLimit = (channel: VoiceChannel) => channel === 'mafia' ? 4 : 13
   const token = async (roomName: string, identity: string, publish: boolean) => {
     const access = new AccessToken(apiKey, apiSecret, { identity, ttl: '2m' })
@@ -70,7 +72,8 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
     const key = mediaKey(code, channel)
     const media = rooms.get(key)
     if (!media) return
-    rooms.delete(key); clearTimeout(media.expiry); send({ type: 'room.stop', code, channel })
+    rooms.delete(key); clearTimeout(media.expiry)
+    if (workerAcceptsChannel(channel)) send({ type: 'room.stop', code, channel })
     for (const [id, entry] of cancelledSpeeches) if (entry.code === code && entry.channel === channel) cancelledSpeeches.delete(id)
     for (const [utteranceId, speech] of speeches) if (speech.code === code && (speech.channel ?? 'public') === channel && speech.gameId === media.gameId) {
       speeches.delete(utteranceId)
@@ -79,7 +82,10 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
     for (const receipt of receipts.values()) if (receipt.code === code && receipt.channel === channel && receipt.gameId === media.gameId) {
       await host?.settleVoiceCost(code, media.gameId, receipt.id).catch(() => undefined)
     }
-    await livekit?.deleteRoom(media.roomName).catch(async () => { await host?.degradeRoom(code, media.gameId, 'Voice could not be closed cleanly. Shared voice is stopped; continue with text.') })
+    await livekit?.deleteRoom(media.roomName).catch(async (error) => {
+      if (isMissingMediaParticipant(error)) return
+      await host?.degradeRoom(code, media.gameId, 'Voice could not be closed cleanly. Shared voice is stopped; continue with text.')
+    })
   }
   const stopRoom = async (code: string) => {
     await Promise.all(CHANNELS.map((channel) => stopChannel(code, channel)))
@@ -93,7 +99,11 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
   }
   const armExpiry = (media: MediaRoom) => {
     clearTimeout(media.expiry)
-    media.expiry = setTimeout(() => { if (rooms.get(mediaKey(media.code, media.channel)) === media) void failRoom(media.code, 'Voice spending could not be renewed. Continue with text.').catch(() => undefined) }, Math.max(0, media.leaseUntil - Date.now()))
+    media.expiry = setTimeout(() => {
+      if (rooms.get(mediaKey(media.code, media.channel)) !== media) return
+      if (media.channel === 'mafia') void stopChannel(media.code, 'mafia').catch(() => undefined)
+      else void failRoom(media.code, 'Voice spending could not be renewed. Continue with text.').catch(() => undefined)
+    }, Math.max(0, media.leaseUntil - Date.now()))
     media.expiry.unref?.()
   }
   const ensureMediaRoom = async (params: { code: string; roomId: string; gameId: string; phaseId: string; channel: VoiceChannel; allowed: string[] }) => {
@@ -121,9 +131,11 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
             roomName, allowed: [...params.allowed], participants: new Set(), leaseUntil: Date.now() + 30_000,
           }
           rooms.set(key, created); armExpiry(created)
-          const workerToken = await token(created.roomName, `ai-${params.gameId}`, true)
-          if (!send({ type: 'room.start', code: params.code, channel: params.channel, gameId: params.gameId, phaseId: created.phaseId, roomName: created.roomName, url, token: workerToken, allowedSeatIds: created.allowed, leaseUntil: created.leaseUntil, sttRate, ttsRate })) {
-            await failRoom(params.code, 'The audio worker disconnected. Continue with text.'); throw new Error('Shared voice disconnected.')
+          if (workerAcceptsChannel(params.channel)) {
+            const workerToken = await token(created.roomName, `ai-${params.gameId}`, true)
+            if (!send({ type: 'room.start', code: params.code, channel: params.channel, gameId: params.gameId, phaseId: created.phaseId, roomName: created.roomName, url, token: workerToken, allowedSeatIds: created.allowed, leaseUntil: created.leaseUntil, sttRate, ttsRate })) {
+              await failRoom(params.code, 'The audio worker disconnected. Continue with text.'); throw new Error('Shared voice disconnected.')
+            }
           }
           return created
         })().finally(() => initializing.delete(key))
@@ -208,7 +220,9 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
           || mafiaAllowed.length === 0
         if (mustStop) { await stopChannel(event.code, 'mafia'); return }
         existingMafia.allowed = [...mafiaAllowed]
-        send({ type: 'room.permissions', code: event.code, channel: 'mafia', gameId: existingMafia.gameId, phaseId: existingMafia.phaseId, allowedSeatIds: existingMafia.allowed })
+        if (workerAcceptsChannel('mafia')) {
+          send({ type: 'room.permissions', code: event.code, channel: 'mafia', gameId: existingMafia.gameId, phaseId: existingMafia.phaseId, allowedSeatIds: existingMafia.allowed })
+        }
         try {
           await Promise.all([...existingMafia.participants].map(async (id) => {
             const allowedNow = existingMafia.allowed.includes(id)
@@ -221,14 +235,14 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
               }
             } catch (error) { if (!isMissingMediaParticipant(error)) throw error }
           }))
-        } catch { await failRoom(event.code, 'Microphone permissions could not be confirmed. Continue with text.') }
+        } catch { await stopChannel(event.code, 'mafia') }
       })
     }
 
     // Proactively spin up the private Mafia room when living human Mafia are already in room audio.
     const activePublic = rooms.get(mediaKey(event.code, 'public'))
     const mafiaRoomId = event.roomId ?? activePublic?.roomId
-    if (!event.stopped && event.gameId && event.phaseId && mafiaRoomId && mafiaAllowed.length > 0 && activePublic && activePublic.gameId === event.gameId && available() && mafiaAllowed.some((id) => activePublic.participants.has(id))) {
+    if (!event.stopped && event.gameId && event.phaseId && mafiaRoomId && mafiaAllowed.length > 0 && activePublic && activePublic.gameId === event.gameId && available() && workerAcceptsChannel('mafia') && mafiaAllowed.some((id) => activePublic.participants.has(id))) {
       const currentMafia = rooms.get(mediaKey(event.code, 'mafia'))
       if (!currentMafia || currentMafia.gameId !== event.gameId || currentMafia.phaseId !== event.phaseId) {
         try {
@@ -246,8 +260,8 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
     if (!host) return
     if (cancelledSpeeches.has(speech.utteranceId)) { await host.handleVoiceEvent({ ...speech, type: 'playback-ended', text: '' }); return }
     if (speeches.has(speech.utteranceId)) return
-    if (!media || media.gameId !== speech.gameId || !available()) {
-      // With no audio participants in this channel, this is an ordinary text turn, not invented playback.
+    if (!media || media.gameId !== speech.gameId || !available() || !workerAcceptsChannel(channel)) {
+      // With no audio worker in this channel, deliver the line directly as a text turn.
       await host.handleVoiceEvent({ ...speech, type: 'playback-ended', text: speech.text })
       return
     }
@@ -280,12 +294,13 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
         }
       }
     }
+    if (event.channel === 'mafia' && !workerAcceptsChannel('mafia')) return
     send({ type: 'cancel', ...event })
   }
   const warmVoice = (event: { code: string; gameId: string; phaseId: string; voiceId: string; channel?: VoiceChannel }) => {
     const channel: VoiceChannel = event.channel ?? 'public'
     const media = rooms.get(mediaKey(event.code, channel))
-    if (media?.gameId === event.gameId && media.phaseId === event.phaseId && available()) send({ type: 'warm', ...event, channel })
+    if (media?.gameId === event.gameId && media.phaseId === event.phaseId && available() && workerAcceptsChannel(channel)) send({ type: 'warm', ...event, channel })
   }
 
   const timer = setInterval(() => {
@@ -306,8 +321,10 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
         await host?.settleVoiceCost(media.code, media.gameId, reservation.reservationId, maximum)
         if (rooms.get(key) !== media) return
         media.leaseUntil = Date.now() + 30_000; armExpiry(media)
-        send({ type: 'room.lease', code: media.code, channel: media.channel, gameId: media.gameId, leaseUntil: media.leaseUntil })
-      }).catch(() => failRoom(media.code, 'Voice spending could not be renewed. Continue with text.')).finally(() => { media.renewing = false })
+        if (workerAcceptsChannel(media.channel)) {
+          send({ type: 'room.lease', code: media.code, channel: media.channel, gameId: media.gameId, leaseUntil: media.leaseUntil })
+        }
+      }).catch(() => media.channel === 'mafia' ? stopChannel(media.code, 'mafia') : failRoom(media.code, 'Voice spending could not be renewed. Continue with text.')).finally(() => { media.renewing = false })
     }
   }, 5_000)
   timer.unref()
@@ -328,7 +345,7 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
               const expected = Buffer.from(workerSecret)
               if (message.type !== 'auth' || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { peer.close(1008, 'Unauthorized'); return }
               if (worker?.readyState === WebSocket.OPEN) { peer.close(1008, 'Worker already attached'); return }
-              clearTimeout(timeout); authenticated = true; worker = peer; lastPong = Date.now()
+              clearTimeout(timeout); authenticated = true; worker = peer; workerSupportsChannels = message.channels === true; lastPong = Date.now()
               peer.send(JSON.stringify({ type: 'ready' })); return
             }
             if (!host) return
@@ -376,12 +393,13 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
               }
               await host.handleVoiceEvent(channel === 'mafia' ? { ...event, channel: 'mafia' } : event)
             } else if (message.type === 'failure') {
-              await failRoom(media.code, 'Shared voice disconnected. Continue with text.')
+              if (channel === 'mafia') await stopChannel(media.code, 'mafia')
+              else await failRoom(media.code, 'Shared voice disconnected. Continue with text.')
             }
           })().catch(() => peer.close(1011, 'Worker protocol error'))
         })
         peer.on('pong', () => { if (worker === peer) lastPong = Date.now() })
-        peer.on('close', () => { clearTimeout(timeout); if (worker === peer) { worker = undefined; const codes = new Set([...rooms.values()].map((item) => item.code)); for (const code of codes) void failRoom(code, 'The audio worker disconnected. Continue with text.').catch(() => undefined) } })
+        peer.on('close', () => { clearTimeout(timeout); if (worker === peer) { worker = undefined; workerSupportsChannels = false; const codes = new Set([...rooms.values()].map((item) => item.code)); for (const code of codes) void failRoom(code, 'The audio worker disconnected. Continue with text.').catch(() => undefined) } })
       })
     }
     server.on('upgrade', upgrade)

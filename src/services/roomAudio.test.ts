@@ -75,7 +75,11 @@ function audioTrack() {
 const enumerateDevices = vi.fn()
 beforeEach(() => {
   livekit.Room.instances = []; livekit.Room.configure = undefined
-  request.mockReset().mockResolvedValue({ url: 'wss://voice.example.test', token: 'short-lived-token' })
+  request.mockReset().mockImplementation(async (_path: string, body?: { channel?: string }) => ({
+    url: 'wss://voice.example.test',
+    token: 'short-lived-token',
+    channel: body?.channel === 'mafia' ? 'mafia' : 'public',
+  }))
   enumerateDevices.mockReset().mockResolvedValue([{ kind: 'audioinput', deviceId: 'mic-1', label: 'Headset microphone' }])
   vi.stubGlobal('navigator', { mediaDevices: { enumerateDevices } })
 })
@@ -389,11 +393,99 @@ describe('shared room audio lifecycle', () => {
     mafiaDawn.room.phaseId = 'dawn-1'
     mafiaDawn.self.capabilities.speak = false
     mafiaDawn.self.capabilities.mafiaChat = false
+    livekit.Room.configure = (room) => { room.localParticipant.permissions.canPublish = false }
     rerender({ state: mafiaDawn, roomConnected: true })
     await waitFor(() => expect(result.current.audio.channel).toBe('public'))
     await waitFor(() => expect(result.current.audio.connected).toBe(true))
     expect(request).toHaveBeenLastCalledWith('/api/rooms/TABLE7/voice-token', {})
     expect(mafiaRoom.disconnect).toHaveBeenCalled()
-    expect(livekit.Room.instances.at(-1)!.microphoneEnabled).toBe(false)
+    const publicRoom2 = livekit.Room.instances.at(-1)!
+    expect(publicRoom2.microphoneEnabled).toBe(false)
+
+    // Entering Day 1 discussion re-enables the microphone once LiveKit grants publish permission, and agent audio stays unmuted.
+    const day1 = structuredClone(mafiaDay)
+    day1.room.phase = 'discussion'
+    day1.room.phaseId = 'day-1'
+    day1.self.capabilities.speak = true
+    day1.self.capabilities.mafiaChat = false
+    rerender({ state: day1, roomConnected: true })
+    await act(async () => {
+      publicRoom2.localParticipant.permissions.canPublish = true
+      publicRoom2.emit(livekit.events.ParticipantPermissionsChanged)
+    })
+    await waitFor(() => expect(publicRoom2.microphoneEnabled).toBe(true))
+    expect(result.current.audio.micEnabled).toBe(true)
+    const botTrack = audioTrack()
+    act(() => publicRoom2.emit(livekit.events.TrackSubscribed, botTrack, {}, { identity: 'ai-game-a' }))
+    expect(botTrack.element.muted).toBe(false)
+  })
+
+  it('auto-recovers public audio on Day 1 discussion if the Dawn reconnect transiently failed', async () => {
+    const mafiaDay = fixture()
+    mafiaDay.self.role = 'mafia'
+    mafiaDay.self.teammates = [{ id: 'bot', name: 'Mara' }]
+    const { result, rerender } = renderHook(({ state, roomConnected }) => useRoomAudio(state, roomConnected), {
+      initialProps: { state: mafiaDay, roomConnected: true },
+    })
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+
+    const mafiaNight = structuredClone(mafiaDay)
+    mafiaNight.room.phase = 'night'
+    mafiaNight.room.phaseId = 'night-1'
+    mafiaNight.self.capabilities.speak = false
+    mafiaNight.self.capabilities.mafiaChat = true
+    rerender({ state: mafiaNight, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.channel).toBe('mafia'))
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+
+    // Transient 503 during Dawn drops the session, then Day 1 discussion retries automatically.
+    request.mockRejectedValueOnce(new Error('Voice briefly unavailable'))
+    const dawn = structuredClone(mafiaDay)
+    dawn.room.phase = 'dawn'
+    dawn.room.phaseId = 'dawn-1'
+    dawn.self.capabilities.speak = false
+    dawn.self.capabilities.mafiaChat = false
+    rerender({ state: dawn, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.error).toContain('Voice briefly unavailable'))
+    expect(result.current.audio.connected).toBe(false)
+
+    const day1 = structuredClone(mafiaDay)
+    day1.room.phase = 'discussion'
+    day1.room.phaseId = 'day-1'
+    day1.self.capabilities.speak = true
+    day1.self.capabilities.mafiaChat = false
+    rerender({ state: day1, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+    expect(result.current.audio.channel).toBe('public')
+    await waitFor(() => expect(result.current.audio.micEnabled).toBe(true))
+  })
+
+  it('reports public channel truthfully when a legacy room server omits channel:mafia and keeps Day 1 working', async () => {
+    request.mockReset().mockResolvedValue({ url: 'wss://voice.example.test', token: 'legacy-public-token' })
+    const mafiaDay = fixture()
+    mafiaDay.self.role = 'mafia'
+    mafiaDay.self.teammates = [{ id: 'bot', name: 'Mara' }]
+    const { result, rerender } = renderHook(({ state, roomConnected }) => useRoomAudio(state, roomConnected), {
+      initialProps: { state: mafiaDay, roomConnected: true },
+    })
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+
+    const mafiaNight = structuredClone(mafiaDay)
+    mafiaNight.room.phase = 'night'
+    mafiaNight.room.phaseId = 'night-1'
+    mafiaNight.self.capabilities.speak = false
+    mafiaNight.self.capabilities.mafiaChat = true
+    rerender({ state: mafiaNight, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.error).toContain('Private Mafia night audio'))
+    expect(result.current.audio.channel).toBe('public')
+
+    const day1 = structuredClone(mafiaDay)
+    day1.room.phase = 'discussion'
+    day1.room.phaseId = 'day-1'
+    day1.self.capabilities.speak = true
+    day1.self.capabilities.mafiaChat = false
+    rerender({ state: day1, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.error).toBe(''))
+    await waitFor(() => expect(result.current.audio.micEnabled).toBe(true))
   })
 })
