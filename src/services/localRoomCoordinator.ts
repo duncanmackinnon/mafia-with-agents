@@ -388,6 +388,7 @@ export function createLocalRoom(input: CreateRoomInput, now = Date.now()): RoomS
     mode: input.mode,
     playerCount: input.playerCount,
     voiceEnabled: input.voiceEnabled,
+    agentNameSeed: randomInt(0x7fffffff) + 1,
     members: [member],
     game: null,
     floor: { status: 'idle' },
@@ -563,6 +564,7 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
     } else if (command.type === 'rematch') {
       if (!view.self.capabilities.rematch) throw new GameRuleError('NOT_HOST', 'Only the host can prepare the rematch after the game.')
       room.game = null
+      room.agentNameSeed = randomInt(0x7fffffff) + 1
       room.floor = { status: 'idle' }
       room.humanSpeakingIds = []
       room.humanCaptions = {}

@@ -236,6 +236,21 @@ describe('Mafia game engine', () => {
 
     const doctorGame = gameWithHumanRole('doctor')
     const humanDoctor = doctorGame.players.find((player) => player.isHuman)!
+    const doctorNight1: GameState = { ...doctorGame, phase: 'night', round: 1 }
+    expect(legalNightTargets(doctorNight1).some((player) => player.id === humanDoctor.id)).toBe(true)
+    expect(canResolveNight(doctorNight1, humanDoctor.id)).toBe(true)
+
+    const doctorSelfRepeatNight: GameState = {
+      ...doctorGame,
+      phase: 'night',
+      round: 2,
+      players: doctorGame.players.map((player) => player.id === humanDoctor.id
+        ? { ...player, lastProtectedId: humanDoctor.id }
+        : player),
+    }
+    expect(legalNightTargets(doctorSelfRepeatNight).some((player) => player.id === humanDoctor.id)).toBe(false)
+    expect(canResolveNight(doctorSelfRepeatNight, humanDoctor.id)).toBe(false)
+
     const previousProtection = doctorGame.players.find((player) => player.id !== humanDoctor.id)!
     const doctorNight: GameState = {
       ...doctorGame,
@@ -245,6 +260,7 @@ describe('Mafia game engine', () => {
         ? { ...player, lastProtectedId: previousProtection.id }
         : player),
     }
+    expect(legalNightTargets(doctorNight).some((player) => player.id === humanDoctor.id)).toBe(true)
     expect(legalNightTargets(doctorNight).some((player) => player.id === previousProtection.id)).toBe(false)
     expect(canResolveNight(doctorNight, previousProtection.id)).toBe(false)
   })

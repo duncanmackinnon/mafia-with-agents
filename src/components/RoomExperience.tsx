@@ -11,6 +11,7 @@ import type {
 } from '../shared/rooms'
 import type { Role } from '../domain/types'
 import { MATCH_MAFIA_COUNT } from '../domain/multiplayerEngine'
+import { ALL_PERSONAS, assignSeededAgentNames } from '../domain/roster'
 import { CharacterPortrait } from './CharacterPortrait'
 import { CopyInvite } from './CopyInvite'
 import { CreatureCustomizer, initialCreature, rememberCreature } from './CreatureCustomizer'
@@ -44,11 +45,17 @@ const PHASE_LABEL: Record<RoomPhase, string> = {
 const ROLE_COPY: Record<Role, { name: string; description: string; objective: string }> = {
   mafia: { name: 'Mafia', description: 'Blend in by day. Nominate a target with your partners at night.', objective: 'Win when the Mafia controls the vote.' },
   sheriff: { name: 'Sheriff', description: 'Investigate one player each night to learn whether they are Mafia.', objective: 'Help the town vote out every Mafia member.' },
-  doctor: { name: 'Doctor', description: 'Protect one other player from the Mafia each night.', objective: 'Help the town vote out every Mafia member.' },
+  doctor: { name: 'Doctor', description: 'Protect one living player (including yourself) each night, never the same player two nights in a row.', objective: 'Help the town vote out every Mafia member.' },
   villager: { name: 'Villager', description: 'Listen for contradictions and decide whom to vote out.', objective: 'Vote out every Mafia member.' },
 }
 
-const WELCOME_CAST = [{ name: 'Mara', seed: 'mara' }, { name: 'Theo', seed: 'theo' }, { name: 'Rook', seed: 'rook' }]
+function initialWelcomeCast() {
+  const seed = Math.floor(Math.random() * 0x7fffffff) || 1
+  return assignSeededAgentNames(ALL_PERSONAS.slice(0, 3), seed).map((persona) => ({
+    name: persona.name.split(/\s+/)[0],
+    seed: `welcome_${seed}_${persona.id}`,
+  }))
+}
 
 function RoleIcon({ role, size = 24 }: { role: Role; size?: number }) {
   return role === 'mafia' ? <MoonStar size={size} /> : role === 'sheriff' ? <Shield size={size} /> : role === 'doctor' ? <Heart size={size} /> : <Sun size={size} />
@@ -97,6 +104,7 @@ function Welcome({ pending, error, inviteCode, onCreate, onJoin }: Pick<RoomExpe
   const [count, setCount] = useState<6 | 12>(6)
   const [voice, setVoice] = useState(true)
   const [rulesOpen, setRulesOpen] = useState(false)
+  const [welcomeCast] = useState(initialWelcomeCast)
   useEffect(() => { rememberCreature(avatarId) }, [avatarId])
   useEffect(() => { if (inviteCode) { setCode(inviteCode); setForm('join') } }, [inviteCode])
   const submit = (event: FormEvent) => {
@@ -115,7 +123,7 @@ function Welcome({ pending, error, inviteCode, onCreate, onJoin }: Pick<RoomExpe
         <h1 id="welcome-title">Everyone has<br />an <em>alibi.</em></h1>
         <p className="welcome-lede">Someone at the table is Mafia. Play with friends or face the computer players on your own.</p>
         <ul className="welcome-cast" aria-label="Meet the computer players">
-          {WELCOME_CAST.map(({ name, seed }) => <li key={seed} className="cast-card"><CharacterPortrait seed={seed} /><span>{name}</span></li>)}
+          {welcomeCast.map(({ name, seed }) => <li key={seed} className="cast-card"><CharacterPortrait seed={seed} /><span>{name}</span></li>)}
         </ul>
       </section>
       <section className="join-card" id="join-table" tabIndex={-1} aria-labelledby="setup-title">
@@ -150,13 +158,15 @@ function useClock(room: RoomView | null) {
   return { seconds, text: seconds === null ? null : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` }
 }
 
-function SeatCard({ seat, selfId, hostId, speaking = false, selected = false, selectable = false, onSelect, lobby = false, votes }: { seat: PublicSeat; selfId: string; hostId: string; speaking?: boolean; selected?: boolean; selectable?: boolean; onSelect?: (id: string) => void; lobby?: boolean; votes?: number }) {
+function SeatCard({ seat, selfId, hostId, speaking = false, selected = false, selectable = false, onSelect, lobby = false, votes, investigation }: { seat: PublicSeat; selfId: string; hostId: string; speaking?: boolean; selected?: boolean; selectable?: boolean; onSelect?: (id: string) => void; lobby?: boolean; votes?: number; investigation?: 'mafia' | 'not-mafia' }) {
   const content = <>
     <div className="seat-art"><CharacterPortrait seed={seat.avatarId || seat.id} /><span className="seat-number-badge">{seat.isHuman ? 'Human' : 'Computer'}</span>{!seat.alive && <span className="eliminated-art"><Skull size={29} /></span>}{speaking && <span className="seat-speaking-label"><AudioLines size={12} /> Speaking</span>}{selected && <span className="seat-selected-check"><Check size={17} strokeWidth={3} /></span>}</div>
     <div className="seat-details"><div className="seat-name"><strong>{seat.name}</strong>{seat.id === hostId && <Crown size={13} aria-label="Host" />}{seat.id === selfId && <span className="you-label">YOU</span>}</div><div className="seat-status">
       {lobby ? <span className={seat.ready ? 'status-ready' : ''}>{seat.ready && <CheckCheck size={12} />}{seat.isHuman && !seat.connected ? 'Reconnecting' : seat.ready ? 'Ready' : 'Not ready'}</span>
         : seat.revealedRole ? <span className={`revealed-role role-${seat.revealedRole}`}><RoleIcon role={seat.revealedRole} size={11} />{ROLE_COPY[seat.revealedRole].name}</span>
-          : !seat.alive ? <span>Eliminated</span> : !seat.connected && seat.isHuman ? <span><WifiOff size={11} />{seat.controller === 'proxy' ? 'Computer filling in' : 'Reconnecting'}</span> : null}
+          : !seat.alive ? <span>Eliminated</span>
+            : investigation ? <span className={`investigation-tag is-${investigation}`}><Eye size={11} />{investigation === 'mafia' ? 'Mafia' : 'Not Mafia'}</span>
+              : !seat.connected && seat.isHuman ? <span><WifiOff size={11} />{seat.controller === 'proxy' ? 'Computer filling in' : 'Reconnecting'}</span> : null}
       {typeof votes === 'number' && votes > 0 && <span className="seat-vote-count">{votes} {votes === 1 ? 'vote' : 'votes'}</span>}
     </div></div>
   </>
@@ -348,12 +358,30 @@ function ActionDock({ snapshot, selectedTarget, pending, connected, onCommand, o
   } else if (room.phase === 'night') {
     icon = <Moon size={25} />
     if (self.capabilities.night && !self.submitted) {
+      const lastProtected = self.lastProtectedId ? room.seats.find((seat) => seat.id === self.lastProtectedId) : undefined
       title = self.role === 'mafia' ? 'Nominate a target' : self.role === 'sheriff' ? 'Choose whom to investigate' : 'Choose whom to protect'
-      detail = target ? `Selected: ${target.name}` : 'Choose an eligible player. Your choice is private.'
+      detail = target
+        ? `Selected: ${target.id === self.seatId ? `${target.name} (yourself)` : target.name}`
+        : self.role === 'doctor'
+          ? lastProtected
+            ? `Choose a living player to protect. You cannot protect ${lastProtected.id === self.seatId ? 'yourself' : lastProtected.name} two nights in a row.`
+            : 'Choose any living player to protect, including yourself. Your choice is private.'
+          : self.role === 'sheriff'
+            ? 'Choose an eligible player to investigate. Their alignment is revealed to you at daybreak.'
+            : 'Choose an eligible player. Your choice is private.'
       control = <button className="button button-coral" type="button" disabled={blocked || !target} onClick={() => target && send({ type: 'night', payload: { targetId: target.id } })}>{pending ? 'Sealing your choice…' : 'Confirm my choice'}</button>
     } else {
+      const sealedTarget = self.nightTargetId ? room.seats.find((seat) => seat.id === self.nightTargetId) : undefined
       title = self.submitted ? 'Night action sealed' : 'Waiting for daybreak'
-      detail = self.submitted ? 'Your choice is private.' : me?.alive ? 'You have no night action.' : 'You’re spectating.'
+      detail = self.submitted
+        ? sealedTarget && self.role === 'sheriff'
+          ? `Investigating ${sealedTarget.name}. Your result will appear at daybreak.`
+          : sealedTarget && self.role === 'doctor'
+            ? `Protecting ${sealedTarget.id === self.seatId ? 'yourself' : sealedTarget.name} tonight.`
+            : sealedTarget && self.role === 'mafia'
+              ? `Nominated ${sealedTarget.name}. Your choice is private.`
+              : 'Your choice is private.'
+        : me?.alive ? 'You have no night action.' : 'You’re spectating.'
     }
   } else if (room.phase === 'vote') {
     title = self.submitted ? 'Vote sealed' : me?.alive ? 'Cast your vote' : 'Watching the vote'
@@ -436,13 +464,14 @@ function MatchResults({ snapshot, onCommand, pending }: { snapshot: RoomSnapshot
 export function RoomExperience(props: RoomExperienceProps) {
   const { snapshot, connection, pending, error, audio, localRoom = false, onCommand, onLeave } = props
   const [selection, setSelection] = useState<{ phaseId: string; seatId: string }>()
+  const [dismissedNoticeKey, setDismissedNoticeKey] = useState('')
   const [privateOpen, setPrivateOpen] = useState(false)
   const [rulesOpen, setRulesOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [recordOpen, setRecordOpen] = useState(false)
   const [leaveOpen, setLeaveOpen] = useState(false)
   const clock = useClock(snapshot?.room ?? null)
-  useEffect(() => { setPrivateOpen(false); setRecordOpen(false); setLeaveOpen(false) }, [snapshot?.room.gameId])
+  useEffect(() => { setPrivateOpen(false); setRecordOpen(false); setLeaveOpen(false); setDismissedNoticeKey('') }, [snapshot?.room.gameId])
   useEffect(() => { if (snapshot?.room.code && document.scrollingElement) document.scrollingElement.scrollTop = 0 }, [snapshot?.room.code, snapshot?.room.phaseId])
   if (!snapshot && connection === 'reconnecting') return <main className="recovery-screen"><div className="recovery-card"><h1>Reconnecting to your room</h1><p role="status">{error || 'Looking for your saved seat…'}</p><button className="button button-cream" type="button" onClick={() => void Promise.resolve(onLeave()).catch(() => undefined)}>Return to setup</button></div></main>
   if (!snapshot) return <Welcome {...props} />
@@ -452,6 +481,12 @@ export function RoomExperience(props: RoomExperienceProps) {
   const lobby = room.phase === 'lobby'
   const canSelect = !pending && connected && !room.suspended && !self.submitted && ((room.phase === 'night' && self.capabilities.night) || (room.phase === 'vote' && self.capabilities.vote))
   const votes = room.votes.reduce<Record<string, number>>((counts, vote) => ({ ...counts, [vote.targetId]: (counts[vote.targetId] ?? 0) + 1 }), {})
+  const investigationsBySeat = new Map(self.investigations.map((item) => [item.targetId, item.result]))
+  const noticeKey = self.privateNotice ? `${room.gameId ?? ''}:${room.round}:${self.privateNotice}` : ''
+  const showPrivateBanner = Boolean(self.privateNotice) && !['lobby', 'role-reveal', 'night', 'game-over'].includes(room.phase) && dismissedNoticeKey !== noticeKey
+  const noticeTone = self.role === 'sheriff' && self.privateNotice
+    ? /\bis Mafia\b/i.test(self.privateNotice) ? 'is-mafia' : 'is-clear'
+    : 'is-neutral'
   return <div className={`room-experience phase-${room.phase} ${lobby ? 'is-lobby' : 'is-playing'}`}>
     <a className="skip-link" href="#room-main">Skip to the table</a>
     <header className="room-header"><Brand small /><span className="header-divider" />{localRoom ? <span className="local-room-label">Local play</span> : <CopyInvite code={room.code} />}<div className={`connection-pill connection-${connection}`} role="status">{connected ? <span className="status-dot" /> : <WifiOff size={13} />}<span>{connected ? 'CONNECTED' : connection === 'reconnecting' ? 'RECONNECTING' : connection === 'connecting' ? 'CONNECTING' : 'OFFLINE'}</span></div><nav className="room-header-actions" aria-label="Room controls"><button className="square-button" type="button" aria-label="How to play" onClick={() => setRulesOpen(true)}><CircleHelp size={18} /></button><button className="square-button" type="button" aria-label="Audio settings" onClick={() => setSettingsOpen(true)}><Settings2 size={18} /></button><button className="square-button leave-button" type="button" aria-label="Leave room" onClick={() => setLeaveOpen(true)}><DoorOpen size={18} /></button></nav></header>
@@ -464,10 +499,11 @@ export function RoomExperience(props: RoomExperienceProps) {
       {(room.budget.mode === 'text' || (room.voice.enabled && !room.voice.available)) && <div className="room-alert" role="status"><MessageCircle size={16} /><span>This table is continuing in text mode.</span></div>}
       <RoundRibbon room={room} clock={clock} />
       <main className="match-layout" id="room-main" tabIndex={-1}><div className="match-table-column">{room.phase === 'game-over' && <MatchResults snapshot={snapshot} onCommand={onCommand} pending={pending || !connected} />}
-        <section className={`cinema-table player-count-${room.playerCount} ${room.phase === 'game-over' ? 'results-table' : ''}`} aria-label="Players at the Mafia table"><div className="felt-table" aria-hidden="true" /><div className="table-roster" role={canSelect ? 'group' : undefined} aria-label={canSelect ? 'Choose your target' : undefined}>{room.seats.map((seat, index) => <div className={`table-seat-position position-${index}`} key={seat.id}><SeatCard seat={seat} selfId={self.seatId} hostId={room.hostId} speaking={room.humanSpeakingIds.includes(seat.id) || (room.floor.status === 'speaking' && room.floor.speakerId === seat.id && room.humanSpeakingIds.length === 0)} selected={selectedTarget === seat.id && self.legalTargetIds.includes(seat.id)} selectable={canSelect && self.legalTargetIds.includes(seat.id)} onSelect={(seatId) => setSelection({ phaseId: room.phaseId, seatId })} votes={['verdict', 'game-over'].includes(room.phase) ? votes[seat.id] : undefined} /></div>)}<SpeakerSpotlight room={room} /></div></section>
+        <section className={`cinema-table player-count-${room.playerCount} ${room.phase === 'game-over' ? 'results-table' : ''}`} aria-label="Players at the Mafia table"><div className="felt-table" aria-hidden="true" /><div className="table-roster" role={canSelect ? 'group' : undefined} aria-label={canSelect ? 'Choose your target' : undefined}>{room.seats.map((seat, index) => <div className={`table-seat-position position-${index}`} key={seat.id}><SeatCard seat={seat} selfId={self.seatId} hostId={room.hostId} speaking={room.humanSpeakingIds.includes(seat.id) || (room.floor.status === 'speaking' && room.floor.speakerId === seat.id && room.humanSpeakingIds.length === 0)} selected={selectedTarget === seat.id && self.legalTargetIds.includes(seat.id)} selectable={canSelect && self.legalTargetIds.includes(seat.id)} onSelect={(seatId) => setSelection({ phaseId: room.phaseId, seatId })} votes={['verdict', 'game-over'].includes(room.phase) ? votes[seat.id] : undefined} investigation={investigationsBySeat.get(seat.id)} /></div>)}<SpeakerSpotlight room={room} /></div></section>
+        {showPrivateBanner && <section className={`private-result-banner ${noticeTone}`} aria-label="Private night result" role="status"><span className="private-result-icon" aria-hidden="true">{self.role === 'sheriff' ? <Eye size={18} /> : <LockKeyhole size={18} />}</span><div className="private-result-copy"><span className="tiny-label">FOR YOUR EYES ONLY</span><p>{self.privateNotice}</p></div><div className="private-result-actions"><button type="button" className="quiet-button private-result-notes" onClick={() => setPrivateOpen(true)}>Notes</button><button type="button" className="square-button private-result-dismiss" aria-label="Hide private night result" onClick={() => setDismissedNoticeKey(noticeKey)}><X size={16} /></button></div></section>}
         {room.phase !== 'game-over' && <ActionDock snapshot={snapshot} selectedTarget={selectedTarget} pending={pending} connected={connected} onCommand={onCommand} onReveal={() => setPrivateOpen(true)} audioProps={props} />}
         <VoteLedger room={room} />
-        <footer className="match-footer"><button type="button" className="private-role-button" onClick={() => setPrivateOpen(true)}><LockKeyhole size={14} /> Your secret <Eye size={14} />{self.capabilities.mafiaChat && <span className="private-chat-available">Private chat</span>}</button><span>{room.seats.filter((seat) => seat.alive).length} alive <i /> {room.seats.length} stories</span><button type="button" className="record-open-button" onClick={() => setRecordOpen(true)}><BookOpen size={15} /> Town record<span>{room.transcript.length}</span></button></footer>
+        <footer className="match-footer"><button type="button" className="private-role-button" onClick={() => setPrivateOpen(true)}><LockKeyhole size={14} /> Your secret <Eye size={14} />{self.investigations.length > 0 && <span className="private-notes-badge">{self.investigations.length} {self.investigations.length === 1 ? 'note' : 'notes'}</span>}{self.capabilities.mafiaChat && <span className="private-chat-available">Private chat</span>}</button><span>{room.seats.filter((seat) => seat.alive).length} alive <i /> {room.seats.length} stories</span><button type="button" className="record-open-button" onClick={() => setRecordOpen(true)}><BookOpen size={15} /> Town record<span>{room.transcript.length}</span></button></footer>
       </div><aside className="desktop-record"><TownRecord key={room.gameId} events={room.transcript} /></aside></main>
     </>}
     <PrivateRole open={privateOpen} onClose={() => setPrivateOpen(false)} snapshot={snapshot} onCommand={onCommand} pending={pending || !connected} error={error} />

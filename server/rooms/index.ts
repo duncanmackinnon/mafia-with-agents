@@ -199,7 +199,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     let room: StoredRoom
     do {
       room = { schemaVersion: 1, id: randomUUID(), code: roomCode(), revision: 1, hostId: member.id, createdAt: now(), expiresAt: now() + 30 * 60_000,
-        mode: input.mode, playerCount: input.playerCount, voiceEnabled: input.voiceEnabled, members: [member], game: null,
+        mode: input.mode, playerCount: input.playerCount, voiceEnabled: input.voiceEnabled, agentNameSeed: randomInt(1, 0x7fffffff), members: [member], game: null,
         floor: { status: 'idle' }, humanSpeakingIds: [], coordinatorEpoch: 0, nextAgentAt: 0, lastHumanSpeechAt: 0,
         speechCounts: {}, observationVersions: {}, budgetState: createBudgetState(),
         budget: { capUsd: 3, spentUsd: 0, reservedUsd: 0, mode: 'enhanced' }, commandReceipts: {},
@@ -286,7 +286,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         }
       } else if (command.type === 'rematch') {
         if (!view.self.capabilities.rematch) throw new GameRuleError('NOT_HOST', 'Only the host can prepare the rematch after the game.')
-        cancelWork(code); room.game = null; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
+        cancelWork(code); room.game = null; room.agentNameSeed = randomInt(1, 0x7fffffff); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
         room.members = room.members.filter(item => !item.leftAt)
         room.members.forEach(item => { item.ready = false; item.proxy = false; item.controlEpoch += 1 })
         room.budgetState = createBudgetState(); room.budget = { capUsd: 3, spentUsd: 0, reservedUsd: 0, mode: 'enhanced' }
@@ -416,7 +416,10 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       if (room.suspendedAt || !room.game) return
       for (const [id, speech] of Object.entries(room.pendingSpeeches ?? {})) if (now() - speech.createdAt > 120_000) delete room.pendingSpeeches![id]
       const game = room.game
-      if ((game.deadline !== null && now() >= game.deadline) || (canAdvanceEarly(game) && now() - game.phaseStartedAt >= 3000)) {
+      const livingHumans = game.players.filter(player => player.isHuman && player.alive && !room.members.find(item => item.id === player.id)?.proxy).length
+      const soloNightComplete = game.phase === 'night' && livingHumans <= 1
+        && game.players.filter(player => player.alive && player.role !== 'villager').every(player => player.id in game.nightActions)
+      if ((game.deadline !== null && now() >= game.deadline) || ((canAdvanceEarly(game) || soloNightComplete) && now() - game.phaseStartedAt >= 3000)) {
         cancelledUtterance = room.floor.utteranceId
         advanceMatch(game, now()); room.publicBudget = { ...room.budget }; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 800; room.speechCounts = {}; room.yieldedObservations = {}; room.revision += 1
         cancelWork(room.code)

@@ -108,7 +108,8 @@ export function createMultiplayerMatch(config: { id: string; roleSeed: string; s
 export function legalMatchTargets(game: MultiplayerMatch, seatId: string, action: 'vote' | 'night'): string[] {
   const actor = game.players.find(player => player.id === seatId)
   if (!actor?.alive || game.phase !== (action === 'vote' ? 'vote' : 'night')) return []
-  let targets = game.players.filter(player => player.alive && player.id !== seatId)
+  const allowSelf = action === 'night' && actor.role === 'doctor'
+  let targets = game.players.filter(player => player.alive && (allowSelf || player.id !== seatId))
   if (action === 'vote') return targets.map(player => player.id)
   if (actor.role === 'villager') return []
   if (actor.role === 'mafia') targets = targets.filter(player => player.role !== 'mafia')
@@ -185,12 +186,14 @@ function resolveNight(game: MultiplayerMatch, now: number) {
   game.privateNotices = {}
   if (doctor && protectedId) {
     doctor.lastProtectedId = protectedId
-    game.privateNotices[doctor.id] = `You protected ${game.players.find(p => p.id === protectedId)?.name}.`
+    game.privateNotices[doctor.id] = protectedId === doctor.id
+      ? 'You protected yourself.'
+      : `You protected ${game.players.find(p => p.id === protectedId)?.name}.`
   } else if (doctor) doctor.lastProtectedId = undefined
   if (sheriff && investigatedId) {
     const investigated = game.players.find(player => player.id === investigatedId)!
     sheriff.knowledge[investigatedId] = investigated.role === 'mafia' ? 'mafia' : 'not-mafia'
-    game.privateNotices[sheriff.id] = `${investigated.name} is ${investigated.role === 'mafia' ? 'Mafia' : 'not Mafia'}.`
+    game.privateNotices[sheriff.id] = `Investigation result: ${investigated.name} is ${investigated.role === 'mafia' ? 'Mafia' : 'not Mafia'}.`
   }
   for (const mafia of living.filter(player => player.role === 'mafia')) {
     game.privateNotices[mafia.id] = killedTarget ? `The Mafia selected ${game.players.find(p => p.id === killedTarget)?.name}.` : 'The Mafia did not select a target.'

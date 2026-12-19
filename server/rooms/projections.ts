@@ -1,5 +1,5 @@
 import { legalMatchTargets, type MatchEvent } from '../../src/domain/multiplayerEngine.js'
-import { ALL_PERSONAS } from '../../src/domain/roster.js'
+import { ALL_PERSONAS, assignSeededAgentNames, seedFromText } from '../../src/domain/roster.js'
 import type { AgentObservation, PublicEvent, PublicSeat, RoomSnapshot } from '../../src/shared/rooms.js'
 import type { RoomMember, StoredRoom } from './model.js'
 
@@ -27,7 +27,12 @@ export function publicSeats(room: StoredRoom, now: number): PublicSeat[] {
     id: member.id, name: member.name, avatarId: member.avatarId, color: '#f1e5ce', isHuman: true,
     alive: true, connected: isPresent(member, now), ready: member.ready, controller: 'human',
   }))
-  return [...humans, ...ALL_PERSONAS.slice(0, room.playerCount - humans.length).map(persona => ({
+  const agentPersonas = assignSeededAgentNames(
+    ALL_PERSONAS.slice(0, room.playerCount - humans.length),
+    room.agentNameSeed ?? seedFromText(room.id),
+    humans.map(human => human.name),
+  )
+  return [...humans, ...agentPersonas.map(persona => ({
     // Public appearance seed is fixed before dealing roles and survives match creation.
     id: `agent-${persona.id}`, name: persona.name, avatarId: `bot_${room.id.replaceAll('-', '').slice(0, 32)}_${persona.id.slice(0, 26)}`, color: persona.color,
     isHuman: false, alive: true, connected: true, ready: true, controller: 'agent' as const,
@@ -67,6 +72,8 @@ export function projectRoom(room: StoredRoom, viewerId: string, now: number, voi
       seatId: viewerId, ...(player ? { role: player.role } : {}),
       teammates: isMafia ? game!.players.filter(item => item.role === 'mafia' && item.id !== viewerId).map(item => ({ id: item.id, name: item.name })) : [],
       investigations: player ? Object.entries(player.knowledge).map(([targetId, result]) => ({ targetId, result })) : [],
+      ...(player?.role === 'doctor' && player.lastProtectedId ? { lastProtectedId: player.lastProtectedId } : {}),
+      ...(phase === 'night' && game?.nightActions[viewerId] ? { nightTargetId: game.nightActions[viewerId]! } : {}),
       ...(game?.privateNotices[viewerId] ? { privateNotice: game.privateNotices[viewerId] } : {}),
       legalTargetIds: canVote ? legalMatchTargets(game!, viewerId, 'vote') : canNight ? legalMatchTargets(game!, viewerId, 'night') : [],
       submitted: phase === 'vote' ? viewerId in game!.ballots : phase === 'night' ? viewerId in game!.nightActions : false,

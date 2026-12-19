@@ -147,7 +147,8 @@ export function deterministicDecision(observation: AgentObservation, memory = up
     return { ...decisionEnvelope(observation), action: { type: 'speak' }, speechIntent, beliefs: memory.beliefs, source: 'deterministic' }
   }
   const actionType = legal.type
-  let targets = legal.targetIds.filter((id) => id !== observation.seatId && observation.players.some((player) => player.id === id && player.alive))
+  const allowSelf = actionType === 'night' && observation.ownKnowledge.role === 'doctor'
+  let targets = legal.targetIds.filter((id) => (allowSelf || id !== observation.seatId) && observation.players.some((player) => player.id === id && player.alive))
   if (actionType === 'night' && observation.ownKnowledge.role === 'mafia') targets = targets.filter((id) => !observation.ownKnowledge.mafiaPartnerIds.includes(id))
   if (actionType === 'night' && observation.ownKnowledge.role === 'sheriff') targets = targets.filter((id) => !(id in observation.ownKnowledge.investigations))
   if (actionType === 'night' && observation.ownKnowledge.role === 'doctor' && targets.length > 1) targets = targets.filter((id) => id !== observation.ownKnowledge.lastProtectedId)
@@ -168,9 +169,13 @@ export function validateDecision(observation: AgentObservation, decision: AgentD
   const legal = observation.legalActions.find((action) => action.type === decision.action.type)
   if (!legal) return decision.action.type === 'pass' && !observation.legalActions.some((action) => action.targetIds.length || action.type === 'speak')
   if (decision.action.type === 'vote' || decision.action.type === 'night') {
+    const allowSelf = decision.action.type === 'night' && observation.ownKnowledge.role === 'doctor'
     if (!decision.action.targetId || !legal.targetIds.includes(decision.action.targetId)) return false
-    if (decision.action.targetId === observation.seatId || !observation.players.some((player) => player.id === decision.action.targetId && player.alive)) return false
+    if ((!allowSelf && decision.action.targetId === observation.seatId) || !observation.players.some((player) => player.id === decision.action.targetId && player.alive)) return false
     if (observation.ownKnowledge.role === 'mafia' && decision.action.type === 'night' && observation.ownKnowledge.mafiaPartnerIds.includes(decision.action.targetId)) return false
+    if (observation.ownKnowledge.role === 'doctor' && decision.action.type === 'night' && observation.ownKnowledge.lastProtectedId
+      && legal.targetIds.some((id) => id !== observation.ownKnowledge.lastProtectedId)
+      && decision.action.targetId === observation.ownKnowledge.lastProtectedId) return false
     if (observation.ownKnowledge.role === 'sheriff') {
       if (decision.action.type === 'vote' && observation.ownKnowledge.investigations[decision.action.targetId] === 'not-mafia') return false
       if (decision.action.type === 'night' && decision.action.targetId in observation.ownKnowledge.investigations) return false

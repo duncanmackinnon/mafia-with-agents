@@ -311,7 +311,7 @@ function scoreTarget(
   }
 
   if (purpose === 'doctor-night') {
-    const trusted = 100 - suspicion
+    const trusted = target.id === player.id ? 100 : 100 - suspicion
     const likelyAttack = influence * (0.6 + traits.evidenceFocus / 250)
     return likelyAttack + trusted * (traits.socialTrust / 220) + noise * instinctSpread
   }
@@ -458,7 +458,9 @@ export function legalNightTargets(state: GameState) {
   const human = state.players.find((player) => player.id === state.userId)
   if (!human?.alive || human.role === 'villager') return []
 
-  let targets = alivePlayers(state).filter((player) => player.id !== human.id)
+  let targets = human.role === 'doctor'
+    ? alivePlayers(state)
+    : alivePlayers(state).filter((player) => player.id !== human.id)
   if (human.role === 'mafia') {
     return targets.filter((player) => player.role !== 'mafia')
   }
@@ -494,7 +496,9 @@ function aiMafiaTarget(state: GameState) {
 function aiRoleTarget(state: GameState, role: 'doctor' | 'sheriff') {
   const actor = alivePlayers(state).find((player) => player.role === role && !player.isHuman)
   if (!actor) return { actor: undefined, target: undefined }
-  let targets = alivePlayers(state).filter((player) => player.id !== actor.id)
+  let targets = role === 'doctor'
+    ? alivePlayers(state)
+    : alivePlayers(state).filter((player) => player.id !== actor.id)
   if (role === 'sheriff') {
     targets = targets.filter((player) => !(player.id in actor.knowledge))
   } else if (actor.lastProtectedId && targets.length > 1) {
@@ -534,7 +538,9 @@ export function resolveNight(state: GameState, humanTargetId?: string) {
     privateNotice = `${mafiaTarget.name} was selected as the Mafia target.`
   }
   if (human.alive && human.role === 'doctor' && doctorTarget) {
-    privateNotice = `You guarded ${doctorTarget.name}.${protectedFromKill ? ' Someone came for them. Your protection held.' : ''}`
+    const guarded = doctorTarget.id === human.id ? 'yourself' : doctorTarget.name
+    const savedLine = protectedFromKill ? ` Someone came for ${doctorTarget.id === human.id ? 'you' : 'them'}. Your protection held.` : ''
+    privateNotice = `You guarded ${guarded}.${savedLine}`
   }
   if (human.alive && human.role === 'sheriff' && sheriffTarget) {
     privateNotice = `Your investigation: ${sheriffTarget.name} is ${sheriffTarget.role === 'mafia' ? 'MAFIA' : 'not Mafia'}.`

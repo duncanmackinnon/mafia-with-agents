@@ -298,4 +298,47 @@ describe('Mafia room experience', () => {
     expect((screen.getByRole('button', { name: 'Select a player' }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByText(/Your seat is saved/)).toBeTruthy()
   })
+
+  it('displays Sheriff investigation results in a private banner and directly on the investigated seat card', () => {
+    const night = fixture('night')
+    night.self.submitted = true
+    night.self.nightTargetId = 'bob'
+    const { rerender } = render(<RoomExperience {...props(night)} />)
+    expect(screen.getByText('Investigating Bob. Your result will appear at daybreak.')).toBeTruthy()
+
+    const dawn = fixture('dawn')
+    dawn.self.privateNotice = 'Investigation result: Bob is Mafia.'
+    dawn.self.investigations = [{ targetId: 'bob', result: 'mafia' }]
+    rerender(<RoomExperience {...props(dawn)} />)
+    expect(screen.getByRole('status', { name: 'Private night result' }).textContent).toContain('Investigation result: Bob is Mafia.')
+    expect(within(screen.getByRole('article', { name: 'Bob' })).getByText('Mafia')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /Your secret/ }).textContent).toContain('1 note')
+    expect(screen.queryByText('Sheriff')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hide private night result' }))
+    expect(screen.queryByRole('status', { name: 'Private night result' })).toBeNull()
+    expect(within(screen.getByRole('article', { name: 'Bob' })).getByText('Mafia')).toBeTruthy()
+  })
+
+  it('lets a Doctor select themselves at night and reminds them of consecutive-night restrictions', () => {
+    const night1 = fixture('night')
+    night1.self.role = 'doctor'
+    night1.self.legalTargetIds = ['alice', 'bob', 'agent']
+    const input = props(night1)
+    const { rerender } = render(<RoomExperience {...input} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Select Alice, yourself' }))
+    expect(screen.getByText('Selected: Alice (yourself)')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm my choice' }))
+    expect(input.onCommand).toHaveBeenCalledWith({ type: 'night', payload: { targetId: 'alice' } })
+
+    const night2 = fixture('night')
+    night2.room.phaseId = 'phase-night-2'
+    night2.room.round = 2
+    night2.self.role = 'doctor'
+    night2.self.lastProtectedId = 'alice'
+    night2.self.legalTargetIds = ['bob', 'agent']
+    rerender(<RoomExperience {...props(night2)} />)
+    expect(screen.queryByRole('button', { name: 'Select Alice, yourself' })).toBeNull()
+    expect(screen.getByText(/cannot protect yourself two nights in a row/i)).toBeTruthy()
+  })
 })

@@ -186,62 +186,43 @@ export function personasForPlayerCount(playerCount: PlayerCount) {
   return ALL_PERSONAS.slice(0, playerCount - 1)
 }
 
-const AGENT_NAMES = {
+const AGENT_FIRST_NAMES = {
   female: [
-    'Ada Marlowe',
-    'Iris Bell',
-    'Clara Wynn',
-    'Mina Cross',
-    'Elena Pike',
-    'Tessa Ward',
-    'Lena Hart',
-    'Vera Frost',
-    'Nadia Shaw',
-    'Celia North',
-    'Maeve Stone',
-    'Phoebe Crane',
-    'Diana Locke',
-    'Sylvie Brooks',
-    'Naomi Blake',
-    'Freya Mercer',
+    'Ada', 'Alice', 'Audrey', 'Camille', 'Clara', 'Chloe', 'Diana', 'Elena', 'Eva',
+    'Fiona', 'Freya', 'Grace', 'Hannah', 'Hazel', 'Iris', 'Isabel', 'Julia', 'Kate',
+    'Lauren', 'Leah', 'Lydia', 'Maeve', 'Maya', 'Mina', 'Molly', 'Naomi', 'Nora',
+    'Olivia', 'Phoebe', 'Rachel', 'Ruby', 'Simone', 'Sophie', 'Tessa', 'Vera', 'Zoe',
   ],
   male: [
-    'Felix Ward',
-    'Owen Slate',
-    'Adrian Cross',
-    'Miles Rowan',
-    'Julian Pike',
-    'Caleb North',
-    'Silas Hart',
-    'Dorian Bell',
-    'Nolan Frost',
-    'Emmett Shaw',
-    'Theo Crane',
-    'Jonah Locke',
-    'Marcus Brooks',
-    'Elliot Blake',
-    'Gideon Stone',
-    'Oscar Wynn',
+    'Adrian', 'Arthur', 'Caleb', 'Colin', 'Daniel', 'David', 'Dean', 'Dorian', 'Elliot',
+    'Emmett', 'Ethan', 'Felix', 'Gabriel', 'Gideon', 'Grant', 'Henry', 'Isaac', 'Jonah',
+    'Julian', 'Leo', 'Liam', 'Lucas', 'Malcolm', 'Marcus', 'Miles', 'Nathan', 'Nolan',
+    'Oliver', 'Oscar', 'Owen', 'Peter', 'Roman', 'Samuel', 'Simon', 'Victor', 'Wesley',
   ],
   neutral: [
-    'Avery Quinn',
-    'Rowan Ellis',
-    'Sage Monroe',
-    'Arden Gray',
-    'Riley James',
-    'Jordan Lane',
-    'Morgan Reese',
-    'Casey Blair',
-    'Robin Drew',
-    'Jamie Wells',
-    'Remy Clarke',
-    'Kit Morgan',
-    'Cameron Vale',
-    'Taylor Reid',
-    'Devon Hayes',
-    'Shiloh Dean',
+    'Arden', 'Blair', 'Cameron', 'Casey', 'Devon', 'Drew', 'Ellis', 'Finley',
+    'Harper', 'Jamie', 'Jordan', 'Jules', 'Kendall', 'Kit', 'Morgan', 'Parker',
+    'Peyton', 'Quinn', 'Remy', 'Riley', 'Robin', 'Sage', 'Shiloh', 'Taylor',
   ],
 } as const
+
+const AGENT_SURNAMES = [
+  'Alvarez', 'Barker', 'Bell', 'Bennett', 'Bishop', 'Blake', 'Boyd', 'Brooks', 'Carter',
+  'Clarke', 'Cole', 'Cooper', 'Crane', 'Cross', 'Dalton', 'Doyle', 'Fields', 'Finch',
+  'Foster', 'Frost', 'Gomez', 'Hale', 'Hart', 'Hayes', 'Keller', 'Kerr', 'Kim', 'Lane',
+  'Locke', 'Madden', 'Marlowe', 'Monroe', 'Nash', 'North', 'Palmer', 'Patel', 'Pierce',
+  'Porter', 'Price', 'Reed', 'Reese', 'Santos', 'Shaw', 'Slate', 'Stone', 'Sutton',
+  'Turner', 'Vance', 'Vega', 'Walker', 'Walsh', 'Ward', 'Warren', 'Wells',
+] as const
+
+export function seedFromText(value: string): number {
+  let hash = 2166136261
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index)
+    hash = Math.imul(hash, 16777619) >>> 0
+  }
+  return (hash % 2147483646) + 1
+}
 
 function seeded(seed: number) {
   let value = Math.abs(Math.trunc(seed)) % 2147483647
@@ -271,24 +252,65 @@ function monogramFor(name: string) {
     .toUpperCase()
 }
 
-/** Rotates public NPC names while preserving stable seat IDs, voices, and colors. */
-export function assignSeededAgentNames(personas: Persona[], seed: number): Persona[] {
-  const decks = {
-    female: shuffled(AGENT_NAMES.female, seed + 6011),
-    male: shuffled(AGENT_NAMES.male, seed + 7013),
-    neutral: shuffled(AGENT_NAMES.neutral, seed + 8017),
+/** Assigns unique randomized NPC names while preserving stable seat IDs, voices, and colors. */
+export function assignSeededAgentNames(
+  personas: Persona[],
+  seed: number,
+  excludedNames: readonly string[] = [],
+): Persona[] {
+  const firstDecks = {
+    female: shuffled(AGENT_FIRST_NAMES.female, seed + 6011),
+    male: shuffled(AGENT_FIRST_NAMES.male, seed + 7013),
+    neutral: shuffled(AGENT_FIRST_NAMES.neutral, seed + 8017),
   }
+  const surnameDeck = shuffled(AGENT_SURNAMES, seed + 9029)
   const positions = { female: 0, male: 0, neutral: 0 }
+  let surnamePos = 0
+
+  const blockedFull = new Set(excludedNames.map((name) => name.trim().toLowerCase()).filter(Boolean))
+  const blockedFirst = new Set(excludedNames.map((name) => name.trim().toLowerCase().split(/\s+/)[0]).filter(Boolean))
+  const usedFirst = new Set<string>()
+  const usedLast = new Set<string>()
+
+  const pickFirst = (category: keyof typeof firstDecks) => {
+    const deck = firstDecks[category]
+    for (let tries = 0; tries < deck.length; tries += 1) {
+      const candidate = deck[positions[category] % deck.length]
+      positions[category] += 1
+      const lower = candidate.toLowerCase()
+      if (!usedFirst.has(lower) && !blockedFirst.has(lower)) {
+        usedFirst.add(lower)
+        return candidate
+      }
+    }
+    const fallback = deck[positions[category] % deck.length]
+    positions[category] += 1
+    usedFirst.add(fallback.toLowerCase())
+    return fallback
+  }
+
+  const pickLast = (firstName: string) => {
+    for (let tries = 0; tries < surnameDeck.length; tries += 1) {
+      const candidate = surnameDeck[surnamePos % surnameDeck.length]
+      surnamePos += 1
+      const lowerLast = candidate.toLowerCase()
+      const lowerFull = `${firstName} ${candidate}`.toLowerCase()
+      if (!usedLast.has(lowerLast) && !blockedFull.has(lowerFull)) {
+        usedLast.add(lowerLast)
+        return candidate
+      }
+    }
+    const fallback = surnameDeck[surnamePos % surnameDeck.length]
+    surnamePos += 1
+    return fallback
+  }
 
   return personas.map((persona) => {
     const hint = persona.voice.browserHint.toLowerCase()
     const category = hint.includes('female') ? 'female' : hint.includes('male') ? 'male' : 'neutral'
-    const position = positions[category]
-    positions[category] += 1
-    const deck = decks[category]
-    const baseName = deck[position % deck.length]
-    const cycle = Math.floor(position / deck.length)
-    const name = cycle ? `${baseName} ${cycle + 1}` : baseName
+    const first = pickFirst(category)
+    const last = pickLast(first)
+    const name = `${first} ${last}`
     return { ...persona, name, monogram: monogramFor(name) }
   })
 }
@@ -303,6 +325,6 @@ export const ROLE_LABELS = {
 export const ROLE_BRIEFS = {
   mafia: 'Blend in by day. At night, choose a townsperson to silence. You win when the Mafia controls the vote.',
   sheriff: 'Each night, investigate one player. You learn whether they are Mafia—but revealing that truth can make you a target.',
-  doctor: 'Each night, protect one living player. A correct read prevents the Mafia kill.',
+  doctor: 'Each night, protect one living player (including yourself), never the same player two nights in a row. A correct read prevents the Mafia kill.',
   villager: 'You have no night power. Listen for contradictions, track alliances, and vote every Mafia member out.',
 } as const

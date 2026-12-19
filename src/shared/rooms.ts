@@ -75,6 +75,8 @@ export interface SelfView {
   role?: Role
   teammates: { id: string; name: string }[]
   investigations: { targetId: string; result: 'mafia' | 'not-mafia' }[]
+  lastProtectedId?: string
+  nightTargetId?: string
   privateNotice?: string
   legalTargetIds: string[]
   submitted: boolean

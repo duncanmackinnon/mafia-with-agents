@@ -85,11 +85,30 @@ describe('authoritative mixed-seat rules', () => {
     expect(run()).toHaveLength(1); expect(run()).toEqual(run())
     expect(['seat-2', 'seat-3']).toContain(run()[0])
   })
-  it('enforces self-target and repeat protection restrictions and preserves the Sheriff ledger', () => {
+  it('allows Doctor self-protection while enforcing consecutive-night limits and preserving the Sheriff ledger', () => {
     const game = night()
+    expect(legalMatchTargets(game, 'seat-3', 'night')).toContain('seat-3')
+    expect(legalMatchTargets(game, 'seat-2', 'night')).not.toContain('seat-2')
+    expect(legalMatchTargets(game, 'seat-0', 'night')).not.toContain('seat-0')
+    submitMatchAction(game, 'seat-0', 'night', 'seat-3')
+    submitMatchAction(game, 'seat-1', 'night', 'seat-3')
+    submitMatchAction(game, 'seat-3', 'night', 'seat-3')
+    advanceMatch(game, 49000)
+    expect(game.players[3].alive).toBe(true)
+    expect(game.players[3].lastProtectedId).toBe('seat-3')
+    expect(game.privateNotices['seat-3']).toBe('You protected yourself.')
+
+    // Next night: Doctor cannot protect themselves two nights in a row.
+    game.phase = 'night'
+    game.nightActions = {}
+    expect(legalMatchTargets(game, 'seat-3', 'night')).not.toContain('seat-3')
+    expect(() => submitMatchAction(game, 'seat-3', 'night', 'seat-3')).toThrow('available targets')
+    expect(legalMatchTargets(game, 'seat-3', 'night')).toContain('seat-4')
+
+    // Protecting another player blocks that player next night, while re-enabling self-protection.
     game.players[3].lastProtectedId = 'seat-4'
     game.players[2].knowledge['seat-4'] = 'not-mafia'
-    expect(legalMatchTargets(game, 'seat-3', 'night')).not.toContain('seat-3')
+    expect(legalMatchTargets(game, 'seat-3', 'night')).toContain('seat-3')
     expect(legalMatchTargets(game, 'seat-3', 'night')).not.toContain('seat-4')
     expect(legalMatchTargets(game, 'seat-2', 'night')).not.toContain('seat-4')
     expect(legalMatchTargets(game, 'seat-4', 'night')).toEqual([])

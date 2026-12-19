@@ -122,6 +122,29 @@ describe('private room service', () => {
     const other = await fixture({ playerCount: 12 })
     expect(other.first.snapshot.room.seats.filter(seat => !seat.isHuman).every(seat => seat.avatarId !== appearance.get(seat.id))).toBe(true)
   })
+  it('assigns unique randomized agent names that avoid human names, stay fixed through dealing, and refresh on rematch', async () => {
+    const f = await fixture({ playerCount: 12 })
+    const lobbyBots = f.first.snapshot.room.seats.filter(seat => !seat.isHuman)
+    const lobbyNames = lobbyBots.map(seat => seat.name)
+    const firstNames = lobbyNames.map(name => name.split(/\s+/)[0].toLowerCase())
+    expect(new Set(lobbyNames).size).toBe(11)
+    expect(new Set(firstNames).size).toBe(11)
+    expect(firstNames).not.toContain('alice')
+    expect(lobbyNames).not.toEqual(['Mara Voss', 'Theo Vale', 'June Holloway', 'Elias Reed', 'Rook Mercer', 'Cora Flint', 'Dax Rowan', 'Nadia Wren', 'Silas Grey', 'Avery Quinn', 'Lena Moss'])
+
+    const started = await f.begin([f.first])
+    expect(started.game!.players.filter(player => !player.isHuman).map(player => player.name)).toEqual(lobbyNames)
+
+    await f.store.transaction(started.code, room => { room.game!.phase = 'game-over'; room.game!.winner = 'town' })
+    await f.refresh(f.first)
+    const rematched = await f.command(f.first, { type: 'rematch' })
+    expect(rematched.status).toBe(200)
+    const rematchNames = rematched.body.room.seats.filter(seat => !seat.isHuman).map(seat => seat.name)
+    expect(rematchNames).not.toEqual(lobbyNames)
+
+    const other = await fixture({ playerCount: 12 })
+    expect(other.first.snapshot.room.seats.filter(seat => !seat.isHuman).map(seat => seat.name)).not.toEqual(lobbyNames)
+  })
   it('rejects lobby speech as an unavailable action without an internal service error', async () => {
     const f = await fixture()
     expect((await f.command(f.first, { type: 'statement', payload: { text: 'Too early.' } })).body.code).toBe('CANNOT_SPEAK')

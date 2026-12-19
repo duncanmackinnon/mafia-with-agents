@@ -27,6 +27,7 @@ export interface StoredRoom {
   mode: 'practice' | 'online'
   playerCount: 6 | 12
   voiceEnabled: boolean
+  agentNameSeed?: number
   members: RoomMember[]
   game: MultiplayerMatch | null
   floor: FloorState

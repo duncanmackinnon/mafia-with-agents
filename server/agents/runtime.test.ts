@@ -3,7 +3,7 @@ import { addSpeech, makeObservation } from '../../evals/tacticalCases.js'
 import type { AgentObservation } from '../../src/shared/rooms.js'
 import { createBudgetState, GameBudget, localCostLedger } from './budget.js'
 import { AgentRuntime } from './runtime.js'
-import { deterministicDecision } from './policy.js'
+import { deterministicDecision, validateDecision } from './policy.js'
 import { WorkPool } from './scheduler.js'
 import type { GenerationRequest, GenerationResult, LanguageModelProvider } from '../providers/openai.js'
 
@@ -207,6 +207,26 @@ describe('scoped agent runtime', () => {
     const spoken = await runtime.speak(observation)
     expect(spoken.intent.claimKind).toBe('authorized-role-claim')
     expect(generate).not.toHaveBeenCalled()
+  })
+  it('allows AI Doctor self-protection while rejecting consecutive repeat protection', () => {
+    const observation = makeObservation('doctor')
+    observation.phase = 'night'
+    observation.phaseId = 'night-1'
+    observation.legalActions = [
+      { type: 'night', targetIds: observation.players.map((player) => player.id) },
+      { type: 'pass', targetIds: [] },
+    ]
+    const selfSave = {
+      gameId: observation.gameId, phaseId: observation.phaseId, decisionWindowId: observation.decisionWindowId,
+      observationVersion: observation.observationVersion, seatId: observation.seatId,
+      action: { type: 'night' as const, targetId: observation.seatId }, source: 'model' as const,
+    }
+    expect(validateDecision(observation, selfSave)).toBe(true)
+    observation.ownKnowledge.lastProtectedId = observation.seatId
+    expect(validateDecision(observation, selfSave)).toBe(false)
+    const next = deterministicDecision(observation)
+    expect(next.action.type).toBe('night')
+    expect(next.action.targetId).not.toBe(observation.seatId)
   })
   it('prioritizes queued speech and cancels queued work before it can bill', async () => {
     const pool = new WorkPool(1)
