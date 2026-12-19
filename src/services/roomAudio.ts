@@ -17,9 +17,6 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
   const localSpeechAbort = useRef<AbortController | null>(null)
   const generation = useRef(0)
   const desiredMicrophone = useRef(false)
-  const botMuted = useRef(false)
-  const activeHumans = useRef(false)
-  const interruptedUtterance = useRef<string | undefined>(undefined)
   const playbackWanted = useRef(false)
   const roomConnectedRef = useRef(roomConnected)
   const micQueue = useRef(Promise.resolve())
@@ -58,7 +55,6 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
   const disconnect = useCallback(async () => {
     generation.current++
     desiredMicrophone.current = false
-    activeHumans.current = false; interruptedUtterance.current = undefined; botMuted.current = false
     playbackWanted.current = false
     lastSpokenUtteranceId.current = undefined
     stopLocalSpeech()
@@ -77,18 +73,6 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
     if ((!roomConnected || !snapshot?.self.capabilities.speak) && audioRef.current.pushToTalk) desiredMicrophone.current = false
     void synchronizeMicrophone()
   }, [snapshot?.self.capabilities.speak, roomConnected, synchronizeMicrophone])
-  // LiveKit and the coordinator can report the end of speech in either order.
-  // Reconcile both signals even if the bot's turn hasn't changed since then.
-  const syncBotPlayback = useCallback(() => {
-    const state = current.current?.room
-    const id = state?.floor.utteranceId
-    const interrupted = !!id && id === interruptedUtterance.current
-    botMuted.current = activeHumans.current || !!state?.humanSpeakingIds.length || interrupted
-    for (const element of elements.current) {
-      if (element.dataset.mafiaBot === 'true') element.muted = !playbackWanted.current || botMuted.current
-    }
-  }, [])
-  useEffect(syncBotPlayback, [syncBotPlayback, snapshot?.room.floor.utteranceId, snapshot?.room.humanSpeakingIds.length])
   useEffect(() => {
     if (!isLocalRoomMode() || !audio.connected || !audio.playbackEnabled) return
     const floor = snapshot?.room.floor
@@ -163,7 +147,7 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
     }
     if (session.current) {
       const room = session.current; const version = generation.current
-      try { await room.startAudio(); if (version !== generation.current || session.current !== room) return; playbackWanted.current = true; for (const element of elements.current) element.muted = element.dataset.mafiaBot === 'true' && botMuted.current; patch({ playbackEnabled: true, error: '' }) }
+      try { await room.startAudio(); if (version !== generation.current || session.current !== room) return; playbackWanted.current = true; for (const element of elements.current) element.muted = false; patch({ playbackEnabled: true, error: '' }) }
       catch { if (version === generation.current) patch({ error: 'Audio could not be unlocked. Try joining audio again.' }) }
       return
     }
@@ -175,11 +159,10 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       const room = new Room({ adaptiveStream: true, dynacast: true, audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
       session.current = room
       const isCurrent = () => version === generation.current && session.current === room
-      const attach = (track: RemoteTrack, _publication: unknown, participant: { identity: string }) => {
+      const attach = (track: RemoteTrack) => {
         if (!isCurrent() || track.kind !== Track.Kind.Audio) return
         const element = track.attach(); element.dataset.mafiaAudio = 'true'
-        element.dataset.mafiaBot = String(participant.identity.startsWith('ai-'))
-        element.muted = !playbackWanted.current || (element.dataset.mafiaBot === 'true' && botMuted.current)
+        element.muted = !playbackWanted.current
         element.style.display = 'none'; document.body.appendChild(element); elements.current.add(element)
       }
       room.on(RoomEvent.TrackSubscribed, attach)
@@ -196,18 +179,6 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       room.on(RoomEvent.ParticipantPermissionsChanged, () => { if (isCurrent()) void synchronizeMicrophone() })
       room.on(RoomEvent.Reconnecting, () => { if (isCurrent()) { if (audioRef.current.pushToTalk) desiredMicrophone.current = false; void synchronizeMicrophone(); patch({ connecting: true }) } })
       room.on(RoomEvent.Reconnected, () => { if (isCurrent()) { patch({ connecting: false, connected: true }); void synchronizeMicrophone() } })
-      room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
-        if (!isCurrent()) return
-        const speaking = speakers.some((speaker) => current.current?.room.seats.some((seat) => seat.id === speaker.identity && seat.isHuman && seat.alive))
-        // Only the turn already playing at the start of an interruption is cancelled.
-        // A repeated speaker update must not mark the following reply as interrupted.
-        if (speaking && !activeHumans.current) {
-          const floor = current.current?.room.floor
-          interruptedUtterance.current = floor?.status === 'speaking' ? floor.utteranceId : undefined
-        }
-        activeHumans.current = speaking
-        syncBotPlayback()
-      })
       await room.startAudio()
       if (!isCurrent()) { await room.disconnect(); return }
       playbackWanted.current = true
@@ -227,7 +198,7 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       if (version !== generation.current) return
       await disconnect(); patch({ error: cause instanceof Error ? cause.message : 'Could not connect room audio.', connecting: false })
     }
-  }, [disconnect, patch, synchronizeMicrophone, syncBotPlayback])
+  }, [disconnect, patch, synchronizeMicrophone])
   const setMicrophone = useCallback(async (enabled: boolean) => {
     if (isLocalRoomMode()) {
       if (enabled) patch({ micEnabled: false, error: 'Live ElevenLabs voice playback is active for characters; type your response in the discussion box.' })
@@ -251,7 +222,7 @@ export function useRoomAudio(snapshot: RoomSnapshot | null, roomConnected = true
       if (enabled) await room?.startAudio()
       if (version !== generation.current || session.current !== room) return
       playbackWanted.current = enabled
-      for (const element of elements.current) element.muted = !enabled || (element.dataset.mafiaBot === 'true' && botMuted.current)
+      for (const element of elements.current) element.muted = !enabled
       patch({ playbackEnabled: enabled, error: '' })
     } catch { if (version === generation.current) patch({ error: 'Audio could not be unlocked. Try joining audio again.' }) }
   }, [patch, stopLocalSpeech])

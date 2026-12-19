@@ -261,61 +261,27 @@ describe('shared room audio lifecycle', () => {
     expect(result.current.audio.playbackEnabled).toBe(false)
   })
 
-  it('keeps the bot muted when a late floor update arrives during human speech', async () => {
-    const { room, rerender, snapshot } = await connected()
-    const bot = audioTrack()
-    act(() => {
-      room.emit(livekit.events.TrackSubscribed, bot, {}, { identity: 'ai-game-a' })
-      room.emit(livekit.events.ActiveSpeakersChanged, [{ identity: 'other' }])
-    })
-    expect(bot.element.muted).toBe(true)
-    const lateFloor = structuredClone(snapshot)
-    lateFloor.room.floor = { status: 'speaking', speakerId: 'bot', utteranceId: 'late-start-event' }
-    rerender({ state: lateFloor, roomConnected: true })
-    act(() => room.emit(livekit.events.ActiveSpeakersChanged, [{ identity: 'other' }]))
-    expect(bot.element.muted).toBe(true)
-    act(() => room.emit(livekit.events.ActiveSpeakersChanged, []))
-    expect(bot.element.muted).toBe(false)
-  })
-
-  it('waits for both speaker signals to clear without muting the other player', async () => {
-    const { room, rerender, snapshot } = await connected()
+  it('keeps the bot audible through human speech and late speaker updates', async () => {
+    const { room, rerender, snapshot, result } = await connected()
     const bot = audioTrack(), human = audioTrack()
+    const next = structuredClone(snapshot)
+    next.room.floor = { status: 'speaking', speakerId: 'bot', utteranceId: 'reply' }
+    rerender({ state: next, roomConnected: true })
     act(() => {
       room.emit(livekit.events.TrackSubscribed, bot, {}, { identity: 'ai-game-a' })
       room.emit(livekit.events.TrackSubscribed, human, {}, { identity: 'other' })
       room.emit(livekit.events.ActiveSpeakersChanged, [{ identity: 'other' }])
     })
-    const next = structuredClone(snapshot)
-    next.room.floor = { status: 'speaking', speakerId: 'bot', utteranceId: 'reply' }
-    next.room.humanSpeakingIds = ['other']
-    rerender({ state: next, roomConnected: true })
-    act(() => room.emit(livekit.events.ActiveSpeakersChanged, []))
-    expect(bot.element.muted).toBe(true)
-    expect(human.element.muted).toBe(false)
-    rerender({ state: { ...next, room: { ...next.room, humanSpeakingIds: [] } }, roomConnected: true })
+    rerender({ state: { ...next, room: { ...next.room, humanSpeakingIds: ['other'] } }, roomConnected: true })
     expect(bot.element.muted).toBe(false)
-  })
-
-  it('keeps the interrupted line muted and honors manual mute across the next turn', async () => {
-    const { result, room, rerender, snapshot } = await connected()
-    const bot = audioTrack()
-    const turn = (utteranceId: string) => {
-      const next = structuredClone(snapshot)
-      next.room.floor = { status: 'speaking', speakerId: 'bot', utteranceId }
-      rerender({ state: next, roomConnected: true })
-    }
-    turn('old')
-    act(() => {
-      room.emit(livekit.events.TrackSubscribed, bot, {}, { identity: 'ai-game-a' })
-      room.emit(livekit.events.ActiveSpeakersChanged, [{ identity: 'other' }])
-      room.emit(livekit.events.ActiveSpeakersChanged, [])
-    })
-    expect(bot.element.muted).toBe(true)
+    expect(human.element.muted).toBe(false)
     await act(async () => { await result.current.setPlayback(false) })
-    turn('new')
+    act(() => room.emit(livekit.events.ActiveSpeakersChanged, []))
+    rerender({ state: next, roomConnected: true })
     expect(bot.element.muted).toBe(true)
+    expect(human.element.muted).toBe(true)
     await act(async () => { await result.current.setPlayback(true) })
     expect(bot.element.muted).toBe(false)
+    expect(human.element.muted).toBe(false)
   })
 })
