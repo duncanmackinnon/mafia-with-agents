@@ -93,6 +93,14 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
     return { text: `${name(contradiction.speakerId)}, those claims conflict. Which one do you stand by, and why did it change?`, targetId: contradiction.speakerId, evidenceIds: contradiction.evidenceIds.filter((id) => memory.events.some((item) => item.id === id)), claimKind: event ? 'public-evidence' : 'question' }
   }
   if (latestChallenge) {
+    if (observation.round === 0) {
+      return {
+        text: `${latestChallenge.speaker}, we haven’t even reached the first night yet. I’m listening to how everyone opens and waiting to see what morning brings. How are you reading the room so far?`,
+        evidenceIds: [latestChallenge.id],
+        targetId: latestChallenge.speakerId,
+        claimKind: 'question',
+      }
+    }
     const selfAccused = memory.claims.some((claim) => claim.targetId === observation.seatId && claim.eventId === latestChallenge.id && ['accuse', 'investigate'].includes(claim.kind))
     const bluffTarget = living.find((player) => !observation.ownKnowledge.mafiaPartnerIds.includes(player.id) && player.id === latestChallenge.speakerId)
     if (observation.ownKnowledge.role === 'mafia' && selfAccused && bluffTarget && observation.round > 1) {
@@ -118,6 +126,23 @@ export function buildDeterministicSpeech(observation: AgentObservation, memory: 
   if (voted) return { text: `${name(voted.speakerId)}, you committed to ${name(voted.targetId)}. What public evidence would make you change that vote?`, evidenceIds: [voted.eventId], targetId: voted.speakerId, claimKind: 'question' }
   const target = [...living].sort((a, b) => probability(memory, b.id) - probability(memory, a.id) || a.id.localeCompare(b.id))[0]
   const subject = target?.name ?? 'Everyone'
+  if (observation.round === 0) {
+    const preNightOpeners = [
+      `Good evening, everyone. Before Night 1 begins, ${subject}, how do you usually play the opening day?`,
+      `Quiet table so far. ${subject}, who seems a little too comfortable before the first night even starts?`,
+      `No clues on the board yet, so tone is all we have. ${subject}, what kind of table are we running tonight?`,
+      `I like hearing everyone’s voice before lights out. ${subject}, say something we can actually remember tomorrow morning?`,
+      `First impressions never prove anything, ${subject}, but I’m still taking notes before Night 1. How are you feeling about this table?`,
+      `Before anyone closes their eyes, let’s hear from the whole room. ${subject}, what’s your read on the mood here?`,
+      `Always interesting who talks first and who hangs back. ${subject}, are you planning to lead tomorrow or listen?`,
+      `Everyone sounds innocent before Night 1. ${subject}, what should we pay attention to once daybreak arrives?`,
+      `Let’s get a few voices on the record before Night 1. ${subject}, what makes someone suspicious to you on Day 1?`,
+      `Nobody knows anything yet, which is the best time to hear how people talk without pressure. ${subject}, what’s your opening read?`,
+      `Glad we get a minute to talk before lights out. ${subject}, how do you tell a real town read from an easy bluff?`,
+    ]
+    const index = [...observation.seatId].reduce((sum, character) => sum + character.charCodeAt(0), 0) % preNightOpeners.length
+    return { text: preNightOpeners[index], evidenceIds: [], claimKind: 'question' }
+  }
   const openers = [
     `${subject}, give us your strongest read and the fact that would overturn it. I want a position we can check when the votes come out.`,
     `Before we build a bandwagon, ${subject}, compare two suspects. What makes one explanation better? Confidence without a reason is an excellent costume for a bad argument.`,

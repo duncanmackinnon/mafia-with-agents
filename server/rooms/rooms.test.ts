@@ -658,7 +658,7 @@ describe('private room service', () => {
   })
   it('rejects captions from dead or stale sources and clears live captions on phase change', async () => {
     const f = await fixture({ voiceAvailable: true }); const initial = await f.begin()
-    await f.store.transaction(initial.code, room => { room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000 })
+    await f.store.transaction(initial.code, room => { room.game!.round = 1; room.game!.phase = 'discussion'; room.game!.phaseId = 'discussion-phase'; room.game!.deadline = f.now() + 180_000 })
     await f.service.tick()
     const scope = { code: initial.code, gameId: initial.game!.id, phaseId: 'discussion-phase', seatId: f.first.snapshot.self.seatId }
     await f.service.handleVoiceEvent({ ...scope, type: 'human-speaking', speaking: true })
@@ -715,6 +715,109 @@ describe('private room service', () => {
     expect((await f.command(f.first, { type: 'statement', payload: { text: 'I suspect Mara because her vote changed.' } })).status).toBe(200)
     f.setTime(f.now() + 400); await f.service.tick(); await flush()
     expect(calledSeats).toHaveLength(6)
+    expect(f.errors).toEqual([])
+  })
+  it('opens pre-night talking with voice permissions and agent speech before Night 1, then lets the host start Night 1', async () => {
+    const mediaUpdates: { phaseId: string; publishSeatIds: string[]; stopped: boolean }[] = []
+    const f = await fixture({
+      voiceAvailable: true,
+      onMediaPermissions: (event) => { mediaUpdates.push({ phaseId: event.phaseId, publishSeatIds: event.publishSeatIds, stopped: event.stopped }) },
+    })
+    const bob = await f.join()
+    const room = await f.begin([f.first, bob])
+    expect(room.game!.phase).toBe('role-reveal')
+    expect((await f.command(f.first, { type: 'acknowledge' })).status).toBe(200)
+    expect((await f.command(bob, { type: 'acknowledge' })).status).toBe(200)
+    f.setTime(f.now() + 3000)
+    await f.refresh(f.first); await f.refresh(bob)
+    await f.service.tick(); await flush()
+
+    let current = (await f.store.read(room.code))!
+    expect(current.game!.phase).toBe('discussion')
+    expect(current.game!.round).toBe(0)
+    expect(mediaUpdates.at(-1)).toMatchObject({
+      phaseId: current.game!.phaseId,
+      publishSeatIds: [f.first.snapshot.self.seatId, bob.snapshot.self.seatId],
+      stopped: false,
+    })
+
+    await f.refresh(f.first); await f.refresh(bob)
+    expect(f.first.snapshot.self.capabilities.speak).toBe(true)
+    expect((await f.command(bob, { type: 'statement', payload: { text: 'Hey everyone, ready for Night 1?' } })).status).toBe(200)
+    f.setTime(f.now() + 1000)
+    await f.refresh(f.first); await f.refresh(bob)
+    await f.service.tick(); await flush()
+    current = (await f.store.read(room.code))!
+    expect(current.floor.status).toBe('preparing')
+    expect(current.floor.speakerId).toMatch(/^agent-/)
+
+    expect((await f.command(bob, { type: 'advance' })).status).toBe(409)
+    expect((await f.command(f.first, { type: 'advance' })).status).toBe(200)
+    current = (await f.store.read(room.code))!
+    expect(current.game!.phase).toBe('night')
+    expect(current.game!.round).toBe(1)
+    expect(mediaUpdates.at(-1)).toMatchObject({ phaseId: current.game!.phaseId, publishSeatIds: [], stopped: false })
+    expect(f.errors).toEqual([])
+  })
+  it('auto-advances multiplayer night to daybreak once all humans and agents with night actions complete them', async () => {
+    const agentResolvers = new Map<string, (decision: AgentDecision) => void>()
+    const f = await fixture({
+      agentPolicy: (observation) => new Promise<AgentDecision>((resolve) => {
+        agentResolvers.set(observation.seatId, resolve)
+      }),
+    })
+    const bob = await f.join()
+    const started = await f.begin([f.first, bob])
+    await f.store.transaction(started.code, room => {
+      const roles = ['sheriff', 'doctor', 'mafia', 'mafia', 'villager', 'villager'] as const
+      room.game!.players.forEach((player, index) => { player.role = roles[index] })
+      room.game!.round = 1
+      room.game!.phase = 'night'
+      room.game!.phaseId = 'night-1'
+      room.game!.phaseStartedAt = f.now()
+      room.game!.deadline = f.now() + 45_000
+      room.game!.nightActions = {}
+    })
+    await f.refresh(f.first); await f.refresh(bob)
+    await f.service.tick(); await flush()
+
+    // Both Mafia agents are pending; humans complete their actions first.
+    const mafiaIds = started.game!.players.slice(2, 4).map(player => player.id)
+    expect([...agentResolvers.keys()].sort()).toEqual([...mafiaIds].sort())
+    expect((await f.command(f.first, { type: 'night', payload: { targetId: mafiaIds[0] } })).status).toBe(200)
+    expect((await f.command(bob, { type: 'night', payload: { targetId: bob.snapshot.self.seatId } })).status).toBe(200)
+
+    // Still waiting for agents with night actions — must not advance yet.
+    f.setTime(f.now() + 2000)
+    await f.refresh(f.first); await f.refresh(bob)
+    await f.service.tick(); await flush()
+    expect((await f.store.read(started.code))!.game!.phase).toBe('night')
+
+    // First Mafia agent submits; second is still pending.
+    const roomBeforeAgents = (await f.store.read(started.code))!
+    const firstObs = projectAgentObservation(roomBeforeAgents, mafiaIds[0], f.now())
+    agentResolvers.get(mafiaIds[0])!({
+      gameId: firstObs.gameId, phaseId: firstObs.phaseId, decisionWindowId: firstObs.decisionWindowId,
+      observationVersion: firstObs.observationVersion, seatId: mafiaIds[0],
+      action: { type: 'night', targetId: firstObs.legalActions[0].targetIds[0] }, source: 'deterministic',
+    })
+    await flush()
+    await f.service.tick(); await flush()
+    expect((await f.store.read(started.code))!.game!.phase).toBe('night')
+
+    // Second Mafia agent submits — all players with night actions (humans + agents) are done!
+    const secondObs = projectAgentObservation((await f.store.read(started.code))!, mafiaIds[1], f.now())
+    agentResolvers.get(mafiaIds[1])!({
+      gameId: secondObs.gameId, phaseId: secondObs.phaseId, decisionWindowId: secondObs.decisionWindowId,
+      observationVersion: secondObs.observationVersion, seatId: mafiaIds[1],
+      action: { type: 'night', targetId: secondObs.legalActions[0].targetIds[0] }, source: 'deterministic',
+    })
+    await flush()
+    await f.service.tick(); await flush()
+
+    const after = (await f.store.read(started.code))!
+    expect(after.game!.phase).toBe('dawn')
+    expect(f.now()).toBeLessThan(started.game!.phaseStartedAt + 45_000)
     expect(f.errors).toEqual([])
   })
 })

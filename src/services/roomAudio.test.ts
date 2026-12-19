@@ -284,4 +284,75 @@ describe('shared room audio lifecycle', () => {
     expect(bot.element.muted).toBe(false)
     expect(human.element.muted).toBe(false)
   })
+
+  it('joins room audio automatically once the game starts and stays idle in lobby', async () => {
+    const lobby = fixture()
+    lobby.room.gameId = null
+    lobby.room.phase = 'lobby'
+    lobby.room.phaseId = 'room-a:lobby'
+    lobby.self.capabilities.speak = false
+    const { result, rerender } = renderHook(({ state, roomConnected }) => useRoomAudio(state, roomConnected), {
+      initialProps: { state: lobby, roomConnected: true },
+    })
+    await act(async () => { await Promise.resolve() })
+    expect(result.current.audio.available).toBe(false)
+    expect(result.current.audio.connected).toBe(false)
+    expect(request).not.toHaveBeenCalled()
+
+    const started = fixture()
+    started.room.phase = 'role-reveal'
+    started.room.phaseId = 'game-a:1'
+    started.room.round = 0
+    started.self.capabilities.speak = false
+    rerender({ state: started, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(result.current.audio.playbackEnabled).toBe(true)
+    expect(result.current.audio.micEnabled).toBe(false)
+  })
+
+  it('stays connected when browser autoplay blocks auto-join and unlocks on the next interaction without overriding manual mute', async () => {
+    let blocked = true
+    livekit.Room.configure = (room) => {
+      room.startAudio.mockImplementation(async () => {
+        if (blocked) throw new DOMException('Autoplay blocked', 'NotAllowedError')
+        room.canPlaybackAudio = true
+      })
+    }
+    const { result } = renderHook(() => useRoomAudio(fixture(), true))
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+    expect(result.current.audio.playbackEnabled).toBe(false)
+    expect(result.current.audio.error).toBe('')
+
+    blocked = false
+    act(() => { window.dispatchEvent(new Event('pointerdown')) })
+    await waitFor(() => expect(result.current.audio.playbackEnabled).toBe(true))
+
+    const room = livekit.Room.instances.at(-1)!
+    await act(async () => { await result.current.setPlayback(false) })
+    expect(result.current.audio.playbackEnabled).toBe(false)
+    const callsBeforeClick = room.startAudio.mock.calls.length
+    act(() => { window.dispatchEvent(new Event('pointerdown')) })
+    await act(async () => { await Promise.resolve() })
+    expect(room.startAudio.mock.calls.length).toBe(callsBeforeClick)
+    expect(result.current.audio.playbackEnabled).toBe(false)
+  })
+
+  it('does not auto-reconnect after manual disconnect, but auto-joins again when a rematch starts a new game', async () => {
+    const { result, rerender, snapshot } = await connected()
+    await act(async () => { await result.current.disconnect() })
+    await act(async () => { await Promise.resolve() })
+    expect(result.current.audio.connected).toBe(false)
+    expect(request).toHaveBeenCalledTimes(1)
+
+    const rematch = structuredClone(snapshot)
+    rematch.room.gameId = 'game-b'
+    rematch.room.phase = 'role-reveal'
+    rematch.room.phaseId = 'game-b:1'
+    rematch.room.round = 0
+    rematch.self.capabilities.speak = false
+    rerender({ state: rematch, roomConnected: true })
+    await waitFor(() => expect(result.current.audio.connected).toBe(true))
+    expect(request).toHaveBeenCalledTimes(2)
+  })
 })

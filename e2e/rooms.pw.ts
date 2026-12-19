@@ -84,6 +84,12 @@ test('browser fallback customizes a creature, finishes a match, and starts a rem
   await expect(roleDialog).toBeVisible()
   await roleDialog.getByRole('button', { name: 'I know my part', exact: true }).click()
 
+  await expect(page.locator('.phase-discussion')).toHaveCount(1)
+  const openingStatement = page.getByRole('textbox', { name: 'Your statement to the table' })
+  await openingStatement.fill('Good evening everyone, ready before Night 1.')
+  await page.getByRole('button', { name: 'Send statement', exact: true }).click()
+  await page.getByRole('button', { name: 'Begin Night 1', exact: true }).click()
+
   await expect(page.locator('.phase-night, .phase-dawn, .phase-discussion')).toHaveCount(1)
   const nightTarget = page.locator('.cinema-seat.is-selectable').first()
   if (await nightTarget.isVisible()) {

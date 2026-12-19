@@ -14,7 +14,7 @@ function match(count = 6) {
 function roles(game: MultiplayerMatch, assignment: Role[] = ['mafia', 'mafia', 'sheriff', 'doctor', 'villager', 'villager']) {
   game.players.forEach((player, index) => { player.role = assignment[index] }); return game
 }
-function night() { const game = roles(match()); advanceMatch(game, 4000); return game }
+function night() { const game = roles(match()); advanceMatch(game, 2000); advanceMatch(game, 4000); return game }
 
 describe('authoritative mixed-seat rules', () => {
   it.each([6, 12])('deals the full %i-seat role deck across human and agent seats reproducibly', count => {
@@ -55,19 +55,52 @@ describe('authoritative mixed-seat rules', () => {
     ])
     expect(game.phase).toBe('verdict')
   })
+  it('opens a pre-night discussion after role reveal before advancing into Night 1', () => {
+    const game = roles(match())
+    expect(game.phase).toBe('role-reveal')
+    expect(game.round).toBe(0)
+    advanceMatch(game, 2000)
+    expect(game.phase).toBe('discussion')
+    expect(game.round).toBe(0)
+    expect(game.deadline).toBe(2000 + 60_000)
+    const opening = submitMatchSpeech(game, 'seat-4', 'Good evening, everyone.', 3000)
+    expect(opening.audience).toBe('public')
+    expect(opening.round).toBe(0)
+    advanceMatch(game, 5000)
+    expect(game.phase).toBe('night')
+    expect(game.round).toBe(1)
+    advanceMatch(game, 50_000)
+    expect(game.phase).toBe('dawn')
+    advanceMatch(game, 58_000)
+    expect(game.phase).toBe('discussion')
+    expect(game.round).toBe(1)
+    expect(game.deadline).toBe(58_000 + 180_000)
+    advanceMatch(game, 60_000)
+    expect(game.phase).toBe('vote')
+  })
   it('resolves simultaneous protection and investigation without leaking either into public events', () => {
     const game = night()
     submitMatchAction(game, 'seat-0', 'night', 'seat-4')
     submitMatchAction(game, 'seat-1', 'night', 'seat-4')
     submitMatchAction(game, 'seat-3', 'night', 'seat-4')
-    submitMatchAction(game, 'seat-2', 'night', 'seat-0')
     expect(canAdvanceEarly(game)).toBe(false)
+    submitMatchAction(game, 'seat-2', 'night', 'seat-0')
+    expect(canAdvanceEarly(game)).toBe(true)
     advanceMatch(game, 49000)
     expect(game.players.every(p => p.alive)).toBe(true)
     expect(game.players[2].knowledge).toEqual({ 'seat-0': 'mafia' })
     expect(game.players[3].lastProtectedId).toBe('seat-4')
     expect(game.events.filter(e => e.audience === 'public').map(e => e.text).join(' ')).not.toContain('investigat')
     expect(game.privateNotices['seat-2']).toContain('Player 0 is Mafia')
+  })
+  it('ignores eliminated night roles and living villagers when deciding night early advance', () => {
+    const game = night()
+    game.players[2].alive = false // Sheriff eliminated
+    submitMatchAction(game, 'seat-0', 'night', 'seat-4')
+    submitMatchAction(game, 'seat-1', 'night', 'seat-4')
+    expect(canAdvanceEarly(game)).toBe(false)
+    submitMatchAction(game, 'seat-3', 'night', 'seat-4')
+    expect(canAdvanceEarly(game)).toBe(true)
   })
   it('lets missing night actions pass and never invents a successful Doctor save', () => {
     const game = night(); advanceMatch(game, 49000)

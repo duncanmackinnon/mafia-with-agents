@@ -319,7 +319,9 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         if (!view.self.capabilities.acknowledge) throw new GameRuleError('WRONG_PHASE', 'Your role has already been acknowledged.')
         game!.acknowledged.push(member.id)
       } else if (command.type === 'advance') {
-        if (!game || member.id !== room.hostId || game.phase !== 'discussion') throw new GameRuleError('WRONG_PHASE', 'Only the host can call the vote during discussion.')
+        if (!game || member.id !== room.hostId || game.phase !== 'discussion') {
+          throw new GameRuleError('WRONG_PHASE', game?.round === 0 ? 'Only the host can start Night 1 during opening discussion.' : 'Only the host can call the vote during discussion.')
+        }
         advanceMatch(game, now()); cancelWork(room.code); room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
         room.nextAgentAt = now() + 500; room.speechCounts = {}; room.yieldedObservations = {}
       } else if (command.type === 'vote' || command.type === 'night') {
@@ -406,8 +408,9 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     const controller = new AbortController()
     const work = { controller, phaseId: observation.phaseId, epoch: leaseEpoch, observationVersion: observation.observationVersion }
     pending.set(key, work)
+    let timedOut = false
     const isCurrent = () => pending.get(key) === work && !controller.signal.aborted && (observation.deadline === null || now() < observation.deadline)
-    const timeout = setTimeout(() => controller.abort(), speaking ? 8_000 : 12_000)
+    const timeout = setTimeout(() => { timedOut = true; controller.abort() }, speaking ? 8_000 : 16_000)
     timeout.unref?.()
     try {
       let decision: AgentDecision
@@ -415,10 +418,15 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         decision = options.agentPolicy && room.budget.mode === 'enhanced'
           ? await options.agentPolicy(observation, { signal: controller.signal, isCurrent }) : basicDecision(observation)
       } catch (error) {
-        if (controller.signal.aborted) return
-        report(error); decision = basicDecision(observation)
+        if (controller.signal.aborted) {
+          if (speaking || !timedOut || pending.get(key) !== work || (observation.deadline !== null && now() >= observation.deadline)) return
+          decision = basicDecision(observation)
+        } else {
+          report(error); decision = basicDecision(observation)
+        }
       }
-      if (!isCurrent()) return
+      if (!timedOut && !isCurrent()) return
+      if (timedOut && (pending.get(key) !== work || (observation.deadline !== null && now() >= observation.deadline))) return
       const result = await store.transaction(room.code, current => {
         const game = current.game
         if (!game || game.id !== observation.gameId || game.phaseId !== observation.phaseId || current.coordinatorEpoch !== leaseEpoch || current.suspendedAt || (game.deadline !== null && now() >= game.deadline)) return undefined
@@ -500,10 +508,8 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       if (room.suspendedAt || !room.game) return
       for (const [id, speech] of Object.entries(room.pendingSpeeches ?? {})) if (now() - speech.createdAt > 120_000) delete room.pendingSpeeches![id]
       const game = room.game
-      const livingHumans = game.players.filter(player => player.isHuman && player.alive && !room.members.find(item => item.id === player.id)?.proxy).length
-      const soloNightComplete = game.phase === 'night' && livingHumans <= 1
-        && game.players.filter(player => player.alive && player.role !== 'villager').every(player => player.id in game.nightActions)
-      if ((game.deadline !== null && now() >= game.deadline) || ((canAdvanceEarly(game) || soloNightComplete) && now() - game.phaseStartedAt >= 3000)) {
+      const earlyAdvanceDelayMs = game.phase === 'night' ? 1500 : 3000
+      if ((game.deadline !== null && now() >= game.deadline) || (canAdvanceEarly(game) && now() - game.phaseStartedAt >= earlyAdvanceDelayMs)) {
         cancelledUtterance = room.floor.utteranceId
         advanceMatch(game, now()); room.publicBudget = { ...room.budget }; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}; room.nextAgentAt = now() + 800; room.speechCounts = {}; room.yieldedObservations = {}; room.revision += 1
         cancelWork(room.code)
