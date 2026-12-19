@@ -13,13 +13,13 @@ import websockets
 import webrtcvad
 from dotenv import load_dotenv
 from livekit import rtc
-from async_timeout import timeout
 from protocol import PlaybackWatermark, SpeechGate, VoiceActivity, completed_text
 from connections import VoiceConnections
 
 load_dotenv()
 LOG = logging.getLogger('mafia.voice')
 STT_RENEW_AFTER_SECONDS = 6
+TTS_RECEIVE_TIMEOUT_SECONDS = 10
 
 
 class Controller:
@@ -118,7 +118,7 @@ class VoiceRoom:
     async def connect_voice(self, voice_id):
         if not voice_id or not voice_id.isalnum() or len(voice_id) > 100:
             raise ValueError('Invalid voice identifier')
-        endpoint = f'wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/multi-stream-input?model_id=eleven_flash_v2_5&output_format=pcm_24000&sync_alignment=true&auto_mode=true'
+        endpoint = f'wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input?model_id=eleven_flash_v2_5&output_format=pcm_24000&sync_alignment=true&auto_mode=true'
         return await websockets.connect(endpoint, additional_headers={'xi-api-key': os.environ['ELEVENLABS_API_KEY']}, max_size=4_194_304, open_timeout=5, close_timeout=1)
 
     def warm(self, voice_id):
@@ -315,7 +315,6 @@ class VoiceRoom:
         finished = False
         socket = None
         dispatched = False
-        broken = False
         progress_at = 0
         previous_prefix = ''
         try:
@@ -327,58 +326,59 @@ class VoiceRoom:
             if not self.gate.accepts(utterance_id) or self.closed or phase_id != self.phase_id:
                 return
             dispatched = True
-            await socket.send(json.dumps({'context_id': utterance_id, 'text': ' '}))
-            await socket.send(json.dumps({'context_id': utterance_id, 'text': text + ' ', 'flush': True}))
-            async with timeout(20):
-                async for raw in socket:
-                    event = json.loads(raw)
-                    if not self.gate.accepts(utterance_id):
-                        break
-                    if event.get('contextId', event.get('context_id')) != utterance_id:
-                        continue
-                    chunk_start = sent_samples / 24000
-                    marks = event.get('alignment') or event.get('normalizedAlignment') or {}
-                    for character, start, duration in zip(marks.get('chars', []), marks.get('charStartTimesMs', []), marks.get('charDurationsMs', [])):
-                        alignment.append((chunk_start + (start + duration) / 1000, character))
-                    if event.get('audio'):
-                        pcm = base64.b64decode(event['audio'])
-                        if len(pcm) % 2:
-                            raise RuntimeError('Invalid PCM frame')
-                        # Small frames keep the output cancellation queue bounded to 100ms.
-                        for index in range(0, len(pcm), 960):
-                            if not self.gate.accepts(utterance_id):
-                                break
-                            data = pcm[index:index + 960]
-                            await self.source.capture_frame(rtc.AudioFrame(data, 24000, 1, len(data) // 2))
-                            sent_samples += len(data) // 2
-                            self.watermark.sent(utterance_id, len(data) // 2)
-                            if not started:
-                                started = True
-                                await self.event('playback-started', phase_id, seatId=message['seatId'], utteranceId=utterance_id)
-                            stamp = time.monotonic()
-                            if stamp - progress_at >= 0.25 and self.gate.accepts(utterance_id):
-                                progress_at = stamp
-                                prefix = completed_text(text, self.watermark.played(utterance_id, self.source.queued_duration), alignment)
-                                if prefix and prefix != previous_prefix:
-                                    previous_prefix = prefix
-                                    await self.event('playback-progress', phase_id, seatId=message['seatId'], utteranceId=utterance_id, text=prefix)
-                    if event.get('is_final') or event.get('isFinal'):
-                        await self.source.wait_for_playout()
-                        finished = started and self.gate.accepts(utterance_id)
-                        break
+            # Each socket carries one line. A space initializes the stream and
+            # the empty string ends input so ElevenLabs sends the final marker.
+            await socket.send(json.dumps({'text': ' '}))
+            await socket.send(json.dumps({'text': text + ' '}))
+            await socket.send(json.dumps({'text': ''}))
+            while self.gate.accepts(utterance_id):
+                # LiveKit capture_frame applies backpressure at playback speed.
+                # Time only the provider wait, never the duration of the line.
+                raw = await asyncio.wait_for(socket.recv(), TTS_RECEIVE_TIMEOUT_SECONDS)
+                event = json.loads(raw)
+                if event.get('error') or event.get('message_type') == 'error':
+                    raise RuntimeError('ElevenLabs rejected the speech request')
+                chunk_start = sent_samples / 24000
+                marks = event.get('alignment') or event.get('normalizedAlignment') or event.get('normalized_alignment') or {}
+                for character, start, duration in zip(marks.get('chars', []), marks.get('charStartTimesMs', marks.get('char_start_times_ms', [])),
+                                                       marks.get('charDurationsMs', marks.get('char_durations_ms', []))):
+                    alignment.append((chunk_start + (start + duration) / 1000, character))
+                if event.get('audio'):
+                    pcm = base64.b64decode(event['audio'])
+                    if len(pcm) % 2:
+                        raise RuntimeError('Invalid PCM frame')
+                    # Small frames keep the output cancellation queue bounded to 100ms.
+                    for index in range(0, len(pcm), 960):
+                        if not self.gate.accepts(utterance_id):
+                            break
+                        data = pcm[index:index + 960]
+                        await self.source.capture_frame(rtc.AudioFrame(data, 24000, 1, len(data) // 2))
+                        sent_samples += len(data) // 2
+                        self.watermark.sent(utterance_id, len(data) // 2)
+                        if not started:
+                            started = True
+                            await self.event('playback-started', phase_id, seatId=message['seatId'], utteranceId=utterance_id)
+                        stamp = time.monotonic()
+                        if stamp - progress_at >= 0.25 and self.gate.accepts(utterance_id):
+                            progress_at = stamp
+                            prefix = completed_text(text, self.watermark.played(utterance_id, self.source.queued_duration), alignment)
+                            if prefix and prefix != previous_prefix:
+                                previous_prefix = prefix
+                                await self.event('playback-progress', phase_id, seatId=message['seatId'], utteranceId=utterance_id, text=prefix)
+                if event.get('is_final') or event.get('isFinal'):
+                    await self.source.wait_for_playout()
+                    finished = started and self.gate.accepts(utterance_id)
+                    break
         except asyncio.CancelledError:
-            broken = True
             raise
         except Exception:
-            broken = True
             LOG.exception('Agent speech failed')
         finally:
             played = self.watermark.played(utterance_id, self.source.queued_duration)
             self.source.clear_queue()
-            if socket:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(socket.send(json.dumps({'context_id': utterance_id, 'close_context': True})), 0.5)
-            await self.tts.release(message['voiceId'], broken=broken)
+            if socket is not None:
+                # An ended single-stream socket cannot return to the warm pool.
+                await self.tts.release(message['voiceId'], broken=True)
             with contextlib.suppress(Exception):
                 await self.settle(message['reservationId'], message['maximumMicros'], finished, undispatched=not dispatched)
                 committed = text if finished else completed_text(text, played, alignment)
