@@ -126,8 +126,14 @@ export function createRoomService(options: RoomServiceOptions = {}) {
   function cancelWork(code: string, phaseOnly?: string) {
     for (const [key, work] of pending) if (key.startsWith(`${code}:`) && (!phaseOnly || work.phaseId === phaseOnly)) { work.controller.abort(); pending.delete(key) }
   }
+  // New evidence invalidates a reply still being drafted, never audio already dispatched.
+  function cancelDraft(code: string) {
+    const key = `${code}:speech`
+    pending.get(key)?.controller.abort()
+    pending.delete(key)
+  }
   function cancelSpeech(code: string, utteranceId?: string) {
-    for (const [key, work] of pending) if (key === `${code}:speech`) { work.controller.abort(); pending.delete(key) }
+    cancelDraft(code)
     void Promise.resolve(options.onSpeechCancelled?.({ code, utteranceId })).catch(report)
   }
   function mediaPermissions(room: StoredRoom) {
@@ -233,8 +239,6 @@ export function createRoomService(options: RoomServiceOptions = {}) {
 
   async function applyCommand(code: string, guestHash: string, command: RoomCommand) {
     let wasPublic = command.type !== 'night' && command.type !== 'mafia-chat'
-    let interruptSpeech = false
-    let cancelledUtterance: string | undefined
     const result = await store.transaction(code, room => {
       checkRoom(room); const member = requireMember(room, guestHash); touch(room, member)
       const receiptId = `${member.id}:${command.commandId}`
@@ -276,7 +280,10 @@ export function createRoomService(options: RoomServiceOptions = {}) {
         if (!game) throw new GameRuleError('CANNOT_SPEAK', 'Wait for the game to begin before speaking.')
         submitMatchSpeech(game, member.id, command.payload.text, now(), command.type === 'mafia-chat')
         wasPublic = command.type === 'statement'
-        if (wasPublic) { room.lastHumanSpeechAt = now(); room.nextAgentAt = now() + 400; interruptSpeech = true; cancelledUtterance = room.floor.utteranceId; room.floor = { status: 'idle' } }
+        if (wasPublic) {
+          room.lastHumanSpeechAt = now()
+          if (room.floor.status === 'idle') room.nextAgentAt = now() + 400
+        }
       } else if (command.type === 'rematch') {
         if (!view.self.capabilities.rematch) throw new GameRuleError('NOT_HOST', 'Only the host can prepare the rematch after the game.')
         cancelWork(code); room.game = null; room.floor = { status: 'idle' }; room.humanSpeakingIds = []; room.humanCaptions = {}
@@ -298,7 +305,7 @@ export function createRoomService(options: RoomServiceOptions = {}) {
     })
     if (!result) throw new GameRuleError('ROOM_NOT_FOUND', 'This room was not found.')
     if (command.type !== 'leave') checkRoom(result.room)
-    if (interruptSpeech) cancelSpeech(code, cancelledUtterance)
+    if (command.type === 'statement' && result.room.floor.status === 'idle') cancelDraft(code)
     if (wasPublic) broadcast(result.room)
     else if (command.type === 'mafia-chat') {
       for (const player of result.room.game?.players.filter(player => player.alive && player.role === 'mafia') ?? []) broadcast(result.room, player.id)
@@ -457,7 +464,6 @@ export function createRoomService(options: RoomServiceOptions = {}) {
   function start() { if (!timer && !closed) { timer = setInterval(() => void tick(), 250); timer.unref?.() } }
 
   async function handleVoiceEvent(event: VoiceEvent) {
-    let interrupted: string | undefined
     const result = await store.transaction(normalizeCode(event.code), room => {
       const game = room.game
       if (!game || game.id !== event.gameId) return false
@@ -495,11 +501,8 @@ export function createRoomService(options: RoomServiceOptions = {}) {
           submitMatchSpeech(game, actor.id, event.text, now()); room.lastHumanSpeechAt = now()
           if (room.humanCaptions) delete room.humanCaptions[actor.id]
         }
-        if (event.speaking || event.type === 'human-transcript') {
-          interrupted = room.floor.utteranceId
-          room.floor = { status: 'idle' }
-        }
-        room.nextAgentAt = now() + 400
+        // During playback nextAgentAt is the worker timeout. Only defer new turns.
+        if (room.floor.status === 'idle') room.nextAgentAt = now() + 400
       } else {
         if (!event.utteranceId || room.floor.utteranceId !== event.utteranceId) return false
         if (event.type === 'playback-started') room.floor.status = 'speaking'
@@ -513,8 +516,10 @@ export function createRoomService(options: RoomServiceOptions = {}) {
       }
       room.revision += 1; return true
     })
-    if (result?.value && (event.speaking || event.type === 'human-transcript')) cancelSpeech(normalizeCode(event.code), interrupted)
-    if (result?.value) broadcast(result.room)
+    if (result?.value) {
+      if (result.room.floor.status === 'idle' && (event.speaking || event.type === 'human-transcript')) cancelDraft(result.room.code)
+      broadcast(result.room)
+    }
     return result?.value ?? false
   }
   async function degradeRoom(code: string, gameId: string, reason = FREE_TEXT_NOTICE, expectedCoordinatorEpoch?: number) {

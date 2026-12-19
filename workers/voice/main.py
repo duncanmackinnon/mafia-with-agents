@@ -266,8 +266,6 @@ class VoiceRoom:
                         if len(pcm) == 960:
                             change = activity.push(vad.is_speech(pcm, 16000))
                             if change is not None:
-                                if change:
-                                    await self.cancel()
                                 await self.event('human-speaking', phase_id, seatId=seat, speaking=change)
                         await speech.send(json.dumps({'message_type': 'input_audio_chunk',
                                                       'audio_base_64': base64.b64encode(pcm).decode(), 'sample_rate': 16000}))

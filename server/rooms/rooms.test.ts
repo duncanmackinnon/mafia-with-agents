@@ -9,7 +9,7 @@ import type { StoredRoom } from './model.js'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!() })
-async function fixture(options: { playerCount?: 6 | 12 } & Pick<RoomServiceOptions, 'voiceAvailable' | 'onSpeech' | 'agentPolicy'> = {}) {
+async function fixture(options: { playerCount?: 6 | 12 } & Pick<RoomServiceOptions, 'voiceAvailable' | 'onSpeech' | 'onSpeechCancelled' | 'agentPolicy'> = {}) {
   let time = 1_000_000
   const store = new MemoryRoomStore()
   const errors: unknown[] = []
@@ -258,6 +258,46 @@ describe('private room service', () => {
     const spoken = stored.game!.events.filter(event => event.kind === 'speech')
     expect(spoken.at(-1)?.text).toBe(prefix); expect(spoken.at(-1)?.interrupted).toBe(true)
     expect(JSON.stringify(projectAgentObservation(stored, speech!.seatId, f.now()))).not.toContain(speech!.text)
+  })
+  it('finishes one bot line through speech, captions, transcripts and typed replies', async () => {
+    const lines: RoomSpeech[] = []
+    let cancellations = 0
+    const f = await fixture({ voiceAvailable: true, onSpeech: line => { lines.push(line) },
+      onSpeechCancelled: () => { cancellations++ } })
+    const room = await f.begin()
+    await f.store.transaction(room.code, current => {
+      current.game!.phase = 'discussion'
+      current.game!.phaseId = 'discussion-phase'
+      current.game!.deadline = f.now() + 180_000
+      current.nextAgentAt = f.now()
+    })
+    await f.service.tick()
+    f.setTime(f.now() + 1100)
+    await f.refresh(f.first)
+    await f.service.tick()
+    await flush()
+    expect(lines).toHaveLength(1)
+    const line = lines[0]
+    const human = { code: room.code, gameId: line.gameId, phaseId: line.phaseId, seatId: f.first.snapshot.self.seatId }
+    const deadline = (await f.store.read(room.code))!.nextAgentAt
+    expect(await f.service.handleVoiceEvent({ ...line, type: 'playback-started' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...human, type: 'human-speaking', speaking: true })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...human, type: 'human-caption', text: 'Wait' })).toBe(true)
+    expect(await f.service.handleVoiceEvent({ ...human, type: 'human-transcript', text: 'Wait a minute.' })).toBe(true)
+    expect((await f.command(f.first, { type: 'statement', payload: { text: 'I disagree.' } })).status).toBe(200)
+    expect(await f.service.handleVoiceEvent({ ...human, type: 'human-speaking', speaking: false })).toBe(true)
+    f.setTime(f.now() + 1200)
+    await f.service.tick()
+    await flush()
+    const during = (await f.store.read(room.code))!
+    expect(cancellations).toBe(0)
+    expect(during.nextAgentAt).toBe(deadline)
+    expect(during.floor.utteranceId).toBe(line.utteranceId)
+    expect(lines).toHaveLength(1)
+    expect(await f.service.handleVoiceEvent({ ...line, type: 'playback-ended' })).toBe(true)
+    const after = (await f.store.read(room.code))!
+    expect(after.floor.status).toBe('idle')
+    expect(after.game!.events.filter(e => e.kind === 'speech').map(e => e.text)).toEqual(['Wait a minute.', 'I disagree.', line.text])
   })
   it('retains overlapping human speakers and rejects dead or stale voice events', async () => {
     const f = await fixture({ voiceAvailable: true }); const bob = await f.join(); const room = await f.begin([f.first, bob])

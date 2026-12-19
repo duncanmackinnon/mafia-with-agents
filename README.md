@@ -36,7 +36,7 @@ By default, local rooms live in memory and disappear when the development API re
 
 ## Shared voice and advanced agents
 
-The production layout is Vercel for the website, an always-on Render Node coordinator, Render Postgres, a Python media worker, and LiveKit Cloud. The worker uses identified microphone tracks, ElevenLabs Scribe realtime transcription, and ElevenLabs character TTS. Only one AI speaker holds the floor; human speech interrupts it. Night and eliminated-player microphone restrictions are enforced by server media permissions, with signed LiveKit webhooks checking joins and publication attempts.
+The production layout is Vercel for the website, an always-on Render Node coordinator, Render Postgres, a Python media worker, and LiveKit Cloud. The worker uses identified microphone tracks, ElevenLabs Scribe realtime transcription, and ElevenLabs character TTS. One AI player speaks at a time. Players can talk over a bot without cutting it off. The next bot waits for human speech to finish. Night and eliminated-player microphone restrictions are enforced by server media permissions, with signed LiveKit webhooks checking joins and publication attempts.
 
 When advanced agents are enabled, the models choose legal actions, including whether to speak, bluff or pass. Each seat tracks public claims, confirmed ballots and its own evidence-linked beliefs. Terra medium plans and writes the selected agent’s line. Luna can rephrase a deterministic fallback line using public information. Up to two affordable consequential calls can use Astra high. Deterministic policies cover unavailable or unfunded model calls. Voice dialogue enters the record only when playback is confirmed, up to the played portion if interrupted.
 
