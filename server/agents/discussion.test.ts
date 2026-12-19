@@ -59,4 +59,21 @@ describe('purposeful discussion', () => {
     expect((await runtime.speak(observation, decision)).intent.text).toBe(line)
     expect(generate).toHaveBeenCalledTimes(1)
   })
+  it('uses pre-night social openers in round 0 without calling for votes or night claims', () => {
+    const observation = scene()
+    observation.round = 0
+    observation.phaseId = 'opening-0'
+    const opening = deterministicDecision(observation)
+    expect(opening.action.type).toBe('speak')
+    expect(opening.speechIntent?.claimKind).toBe('question')
+    expect(opening.speechIntent?.text).not.toMatch(/\bvote\b/i)
+    expect(validateDecision(observation, opening)).toBe(true)
+
+    addSpeech(observation, 0, opening.speechIntent!.text)
+    addSpeech(observation, 2, `${observation.players[0].name}, what are you thinking before lights out?`)
+    const reply = deterministicDecision(observation)
+    expect(reply.action.type).toBe('speak')
+    expect(reply.speechIntent?.text).toContain('first night')
+    expect(validateDecision(observation, reply)).toBe(true)
+  })
 })

@@ -57,13 +57,17 @@ export class GameRuleError extends Error {
   constructor(public code: string, message: string) { super(message); this.name = 'GameRuleError' }
 }
 export const PHASE_SECONDS = { 'role-reveal': 30, night: 45, dawn: 8, vote: 30, verdict: 8 } as const
+export const OPENING_DISCUSSION_SECONDS: Readonly<Record<PlayerCount, number>> = { 6: 60, 12: 90 }
 export const MATCH_MAFIA_COUNT: Readonly<Record<PlayerCount, number>> = { 6: 2, 12: 3 }
 function keyedOrder(seed: string, purpose: string, value: string) {
   return hmacSha256Hex(seed, `${purpose}:${value}`)
 }
-function duration(phase: GamePhase, count: number): number | null {
+function duration(phase: GamePhase, count: number, round: number): number | null {
   if (phase === 'game-over') return null
-  if (phase === 'discussion') return count === 12 ? 360 : 180
+  if (phase === 'discussion') {
+    if (round === 0) return count === 12 ? OPENING_DISCUSSION_SECONDS[12] : OPENING_DISCUSSION_SECONDS[6]
+    return count === 12 ? 360 : 180
+  }
   return PHASE_SECONDS[phase]
 }
 export function addMatchEvent(
@@ -157,7 +161,7 @@ function enterPhase(game: MultiplayerMatch, phase: GamePhase, now: number, text:
   game.phase = phase
   game.phaseId = `${game.id}:${++game.phaseNumber}`
   game.phaseStartedAt = now
-  const seconds = duration(phase, game.players.length)
+  const seconds = duration(phase, game.players.length, game.round)
   game.deadline = seconds === null ? null : now + seconds * 1000
   addMatchEvent(game, text, now)
 }
@@ -226,7 +230,9 @@ function resolveVote(game: MultiplayerMatch, now: number) {
   if (!finishIfWon(game, now)) enterPhase(game, 'verdict', now, 'The votes are revealed. Take a moment to compare them.')
 }
 export function advanceMatch(game: MultiplayerMatch, now: number) {
-  if (game.phase === 'role-reveal' || game.phase === 'verdict') {
+  if (game.phase === 'role-reveal') {
+    enterPhase(game, 'discussion', now, 'Before the first night falls, take a moment to talk around the table.')
+  } else if (game.phase === 'verdict' || (game.phase === 'discussion' && game.round === 0)) {
     game.round += 1
     game.nightActions = {}; game.ballots = {}; game.privateNotices = {}; game.revealedVotes = []
     enterPhase(game, 'night', now, `Night ${game.round}. The town closes its eyes.`)
@@ -237,6 +243,7 @@ export function advanceMatch(game: MultiplayerMatch, now: number) {
 }
 export function canAdvanceEarly(game: MultiplayerMatch) {
   if (game.phase === 'role-reveal') return game.players.every(player => game.acknowledged.includes(player.id))
+  if (game.phase === 'night') return game.players.filter(player => player.alive && player.role !== 'villager').every(player => player.id in game.nightActions)
   if (game.phase === 'vote') return game.players.filter(player => player.alive).every(player => player.id in game.ballots)
   return false
 }

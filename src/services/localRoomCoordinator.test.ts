@@ -7,6 +7,7 @@ import {
   getLocalRoomSnapshot,
   joinLocalRoom,
   setLocalRoomMode,
+  subscribeLocalRoom,
 } from './localRoomCoordinator'
 import { useRoomClient } from './roomClient'
 
@@ -59,7 +60,27 @@ describe('local browser room coordinator', () => {
       phaseId: started.room.phaseId,
       type: 'acknowledge',
     })
-    expect(afterAck.room.phase).toBe('night')
+    expect(afterAck.room.phase).toBe('discussion')
+    expect(afterAck.room.round).toBe(0)
+    expect(afterAck.self.capabilities.speak).toBe(true)
+
+    const spoken = applyLocalRoomCommand(started.room.code, {
+      commandId: crypto.randomUUID(),
+      gameId: started.room.gameId,
+      phaseId: afterAck.room.phaseId,
+      type: 'statement',
+      payload: { text: 'Hello everyone before Night 1.' },
+    })
+    expect(spoken.room.transcript.at(-1)?.text).toBe('Hello everyone before Night 1.')
+
+    const inNight = applyLocalRoomCommand(started.room.code, {
+      commandId: crypto.randomUUID(),
+      gameId: started.room.gameId,
+      phaseId: spoken.room.phaseId,
+      type: 'advance',
+    })
+    expect(inNight.room.phase).toBe('night')
+    expect(inNight.room.round).toBe(1)
 
     const restored = getLocalRoomSnapshot(started.room.code)
     expect(restored.self.role).toBe(started.self.role)
@@ -67,7 +88,7 @@ describe('local browser room coordinator', () => {
     applyLocalRoomCommand(started.room.code, {
       commandId: crypto.randomUUID(),
       gameId: started.room.gameId,
-      phaseId: afterAck.room.phaseId,
+      phaseId: inNight.room.phaseId,
       type: 'leave',
     })
     expect(() => getLocalRoomSnapshot(started.room.code)).toThrow(/expired/i)
@@ -112,5 +133,70 @@ describe('local browser room coordinator', () => {
     expect(() =>
       joinLocalRoom({ code: 'NOTREAL', name: 'Guest', avatarId: 'theo' }),
     ).toThrow(/not found/i)
+  })
+
+  it('auto-advances local night to daybreak once all humans and agents with night actions complete them', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(100_000)
+      const created = createLocalRoom({
+        name: 'Duncan',
+        avatarId: 'cr1-433100',
+        playerCount: 6,
+        mode: 'online',
+        voiceEnabled: false,
+      }, 100_000)
+      const readied = applyLocalRoomCommand(created.room.code, {
+        commandId: crypto.randomUUID(),
+        gameId: null,
+        phaseId: created.room.phaseId,
+        type: 'ready',
+        payload: { ready: true },
+      }, 100_000)
+      const started = applyLocalRoomCommand(readied.room.code, {
+        commandId: crypto.randomUUID(),
+        gameId: null,
+        phaseId: readied.room.phaseId,
+        type: 'start',
+      }, 100_000)
+      const opening = applyLocalRoomCommand(started.room.code, {
+        commandId: crypto.randomUUID(),
+        gameId: started.room.gameId,
+        phaseId: started.room.phaseId,
+        type: 'acknowledge',
+      }, 100_000)
+      let latest = applyLocalRoomCommand(started.room.code, {
+        commandId: crypto.randomUUID(),
+        gameId: started.room.gameId,
+        phaseId: opening.room.phaseId,
+        type: 'advance',
+      }, 100_000)
+      expect(latest.room.phase).toBe('night')
+
+      if (latest.self.capabilities.night) {
+        latest = applyLocalRoomCommand(started.room.code, {
+          commandId: crypto.randomUUID(),
+          gameId: started.room.gameId,
+          phaseId: latest.room.phaseId,
+          type: 'night',
+          payload: { targetId: latest.self.legalTargetIds[0] },
+        }, 100_000)
+      }
+
+      const stop = subscribeLocalRoom(
+        started.room.code,
+        (snap) => { latest = snap },
+        () => undefined,
+      )
+      try {
+        // Advance far less than the 45-second night timer; agents submit and night auto-advances to dawn.
+        await vi.advanceTimersByTimeAsync(4_000)
+        expect(latest.room.phase).toBe('dawn')
+      } finally {
+        stop()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

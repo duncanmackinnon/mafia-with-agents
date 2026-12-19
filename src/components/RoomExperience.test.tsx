@@ -353,4 +353,23 @@ describe('Mafia room experience', () => {
     rerender(<RoomExperience {...props(solo)} />)
     expect(within(screen.getByRole('dialog', { name: 'Leave this room?' })).getByText(/leaving will close this room/i)).toBeTruthy()
   })
+
+  it('presents opening talk before Night 1 with a Begin Night 1 control for the host in multiplayer', () => {
+    const opening = fixture('discussion')
+    opening.room.round = 0
+    const hostInput = props(opening)
+    const { rerender } = render(<RoomExperience {...hostInput} />)
+    expect(screen.getByText('OPENING')).toBeTruthy()
+    expect(screen.getByText('Opening talk')).toBeTruthy()
+    expect(screen.getByText('Before Night 1')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Talk before Night 1' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Call the vote' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Begin Night 1' }))
+    expect(hostInput.onCommand).toHaveBeenCalledWith({ type: 'advance' })
+
+    const guestOpening = structuredClone(opening)
+    guestOpening.self.seatId = 'bob'
+    rerender(<RoomExperience {...props(guestOpening)} />)
+    expect(screen.queryByRole('button', { name: 'Begin Night 1' })).toBeNull()
+  })
 })

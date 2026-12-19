@@ -139,7 +139,7 @@ export function createVoiceBridge(options: VoiceBridgeOptions = {}) {
       try {
         await Promise.all([...media.participants].map(async (id) => {
           try { await livekit?.updateParticipant(media.roomName, id, undefined, { canSubscribe: true, canPublish: media.allowed.includes(id), canPublishData: false, canPublishSources: [2] }) }
-          catch (error) { if (isMissingMediaParticipant(error)) media.participants.delete(id); else throw error }
+          catch (error) { if (!isMissingMediaParticipant(error)) throw error }
         }))
       } catch { await failRoom(event.code, 'Microphone permissions could not be confirmed. Continue with text.') }
     })

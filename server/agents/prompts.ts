@@ -28,6 +28,9 @@ export function buildDecisionInput(observation: AgentObservation, memory: SeatMe
     seat: observation.seatId,
     phase: observation.phase,
     round: observation.round,
+    ...(observation.round === 0 && observation.phase === 'discussion'
+      ? { openingBeforeNightOne: 'No night results or votes exist yet. Greet the table, share an early impression, or ask an opening question rather than calling for votes or claiming night actions.' }
+      : {}),
     players: observation.players.map((player) => ({ id: player.id, name: player.name, alive: player.alive, ...(player.revealedRole ? { revealed: player.revealedRole } : {}) })),
     private: {
       role: observation.ownKnowledge.role,

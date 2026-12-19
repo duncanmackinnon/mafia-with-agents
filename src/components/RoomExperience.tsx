@@ -220,9 +220,22 @@ function RoomLobby({ snapshot, pending, connected, onCommand, localRoom }: { sna
 }
 
 function RoundRibbon({ room, clock }: { room: RoomView; clock: ReturnType<typeof useClock> }) {
-  const steps: { phase: RoomPhase; label: string; icon: ReactNode }[] = [{ phase: 'night', label: 'Night', icon: <Moon size={15} /> }, { phase: 'dawn', label: 'Daybreak', icon: <Sun size={15} /> }, { phase: 'discussion', label: 'Discussion', icon: <MessageCircle size={15} /> }, { phase: 'vote', label: 'Vote', icon: <Fingerprint size={15} /> }, { phase: 'verdict', label: 'Verdict', icon: <Shield size={15} /> }]
+  const preNight = room.round === 0
+  const steps: { phase: RoomPhase; label: string; icon: ReactNode }[] = preNight
+    ? [
+        { phase: 'role-reveal', label: 'Your secret', icon: <LockKeyhole size={15} /> },
+        { phase: 'discussion', label: 'Opening talk', icon: <MessageCircle size={15} /> },
+        { phase: 'night', label: 'Night 1', icon: <Moon size={15} /> },
+      ]
+    : [
+        { phase: 'night', label: 'Night', icon: <Moon size={15} /> },
+        { phase: 'dawn', label: 'Daybreak', icon: <Sun size={15} /> },
+        { phase: 'discussion', label: 'Discussion', icon: <MessageCircle size={15} /> },
+        { phase: 'vote', label: 'Vote', icon: <Fingerprint size={15} /> },
+        { phase: 'verdict', label: 'Verdict', icon: <Shield size={15} /> },
+      ]
   const current = steps.findIndex((step) => step.phase === room.phase)
-  return <div className="round-ribbon"><div className="round-number"><span>ROUND</span><strong>{String(Math.max(1, room.round)).padStart(2, '0')}</strong></div><ol aria-label="Round progress">{steps.map((step, index) => <li key={step.phase} className={step.phase === room.phase ? 'is-current' : current > index ? 'is-past' : ''} aria-current={step.phase === room.phase ? 'step' : undefined}>{current > index ? <Check size={15} /> : step.icon}<span>{step.label}</span></li>)}</ol><div className={`phase-timer ${clock.seconds !== null && clock.seconds <= 20 ? 'is-urgent' : ''}`} role="timer" aria-live="off" aria-label={clock.text ? `${clock.text} remaining` : 'Waiting for the next phase'}><span>{clock.text ? 'TIME LEFT' : room.phase === 'role-reveal' ? 'GET ACQUAINTED' : 'AT THE TABLE'}</span><strong>{clock.text ?? `${room.seats.filter((seat) => seat.alive).length} alive`}</strong></div></div>
+  return <div className="round-ribbon"><div className="round-number"><span>{preNight ? 'OPENING' : 'ROUND'}</span><strong>{preNight ? '00' : String(room.round).padStart(2, '0')}</strong></div><ol aria-label="Round progress">{steps.map((step, index) => <li key={step.phase} className={step.phase === room.phase ? 'is-current' : current > index ? 'is-past' : ''} aria-current={step.phase === room.phase ? 'step' : undefined}>{current > index ? <Check size={15} /> : step.icon}<span>{step.label}</span></li>)}</ol><div className={`phase-timer ${clock.seconds !== null && clock.seconds <= 20 ? 'is-urgent' : ''}`} role="timer" aria-live="off" aria-label={clock.text ? `${clock.text} remaining` : 'Waiting for the next phase'}><span>{clock.text ? 'TIME LEFT' : room.phase === 'role-reveal' ? 'GET ACQUAINTED' : 'AT THE TABLE'}</span><strong>{clock.text ?? `${room.seats.filter((seat) => seat.alive).length} alive`}</strong></div></div>
 }
 
 function SpeakerSpotlight({ room }: { room: RoomView }) {
@@ -237,11 +250,11 @@ function SpeakerSpotlight({ room }: { room: RoomView }) {
   if (room.phase === 'game-over') return null
   if (room.phase !== 'discussion') return <div className={`table-spotlight phase-spotlight spotlight-${room.phase}`}><div className="spotlight-symbol" aria-hidden="true">{room.phase === 'night' ? <Moon size={36} /> : room.phase === 'vote' ? <Fingerprint size={36} /> : room.phase === 'dawn' ? <Sun size={36} /> : room.phase === 'verdict' ? <Shield size={36} /> : <LockKeyhole size={34} />}</div><h2>{PHASE_LABEL[room.phase]}</h2></div>
   return <div className={`table-spotlight discussion-spotlight ${current ? 'has-speaker' : ''} ${humanCaptions.length ? 'has-human-captions' : ''}`}>
-    <div className="live-label">{activeHumans.length || current ? 'Speaking' : humanCaptions.length ? 'Live captions' : room.floor.status === 'preparing' ? 'Preparing a reply' : 'Discussion'}</div>
+    <div className="live-label">{activeHumans.length || current ? 'Speaking' : humanCaptions.length ? 'Live captions' : room.floor.status === 'preparing' ? 'Preparing a reply' : room.round === 0 ? 'Before Night 1' : 'Discussion'}</div>
     <div className="spotlight-speakers">{activeHumans.length ? activeHumans.map((seat) => <span className="human-speaker-chip" key={seat.id}><AudioLines size={14} />{seat.name}</span>) : <h2>{humanCaptions.length ? 'The room, in words' : current || room.floor.status === 'preparing' ? bot?.name ?? 'The table' : 'The floor is open'}</h2>}</div>
     {humanCaptions.length ? <section className="human-live-captions" aria-label="Live human captions" aria-live="polite" aria-relevant="additions text" tabIndex={0}>
       {humanCaptions.map(({ seat, text }) => <article className="human-live-caption" key={seat.id} aria-label={`${seat.name}, live caption`}><div className="human-caption-byline"><strong>{seat.name}</strong><span>Live caption</span></div><p>{text}</p></article>)}
-    </section> : <div className="spotlight-quote">{activeHumans.length ? <p className="spotlight-idle">Waiting for captions…</p> : room.floor.caption && (current || room.floor.status === 'interrupted') ? <><p>“{room.floor.caption}”</p><span className="caption-status">{room.floor.status === 'interrupted' ? 'Interrupted' : 'Live caption'}</span></> : room.floor.status === 'preparing' ? null : lastSpeech ? <><p>“{lastSpeech.text}”</p><span className="caption-status">{lastSpeech.speaker} · Last heard{lastSpeech.interrupted ? ' · Interrupted' : ''}</span></> : <p className="spotlight-idle">No statements yet.</p>}</div>}
+    </section> : <div className="spotlight-quote">{activeHumans.length ? <p className="spotlight-idle">Waiting for captions…</p> : room.floor.caption && (current || room.floor.status === 'interrupted') ? <><p>“{room.floor.caption}”</p><span className="caption-status">{room.floor.status === 'interrupted' ? 'Interrupted' : 'Live caption'}</span></> : room.floor.status === 'preparing' ? null : lastSpeech ? <><p>“{lastSpeech.text}”</p><span className="caption-status">{lastSpeech.speaker} · Last heard{lastSpeech.interrupted ? ' · Interrupted' : ''}</span></> : <p className="spotlight-idle">{room.round === 0 ? 'Say hello before the first night begins.' : 'No statements yet.'}</p>}</div>}
   </div>
 }
 
@@ -340,13 +353,15 @@ function ActionDock({ snapshot, selectedTarget, pending, connected, onCommand, o
   const target = self.legalTargetIds.includes(selectedTarget) ? room.seats.find((seat) => seat.id === selectedTarget) : undefined
   const blocked = pending || !connected || room.suspended
   const send = (command: RoomAction) => { void Promise.resolve(onCommand(command)).catch(() => undefined) }
-  const soloHostCanCallVote = self.seatId === room.hostId && Boolean(me?.alive) && room.seats.filter((seat) => seat.isHuman && seat.alive).length <= 1
+  const preNightDiscussion = room.phase === 'discussion' && room.round === 0
+  const hostCanStartNight = preNightDiscussion && self.seatId === room.hostId && Boolean(me?.alive)
+  const soloHostCanCallVote = !preNightDiscussion && self.seatId === room.hostId && Boolean(me?.alive) && room.seats.filter((seat) => seat.isHuman && seat.alive).length <= 1
   if (room.phase === 'discussion') return <section className="action-dock discussion-dock" aria-label="Your discussion controls">
-    <div className="dock-topline"><h2>{me?.alive ? 'Speak to the table' : 'Spectating'}</h2><AudioControls {...audioProps} micAllowed={self.capabilities.speak && connected && !room.suspended} /></div>
+    <div className="dock-topline"><h2>{me?.alive ? (preNightDiscussion ? 'Talk before Night 1' : 'Speak to the table') : 'Spectating'}</h2><AudioControls {...audioProps} micAllowed={self.capabilities.speak && connected && !room.suspended} /></div>
     {self.capabilities.speak
-      ? <TextComposer disabled={blocked} onSubmit={(text) => onCommand({ type: 'statement', payload: { text } })} />
+      ? <TextComposer disabled={blocked} placeholder={preNightDiscussion ? 'Say hello before Night 1…' : 'Make your case to the table…'} onSubmit={(text) => onCommand({ type: 'statement', payload: { text } })} />
       : <p className="dock-note">{me?.alive ? 'Your seat can’t speak right now.' : 'Eliminated players can follow the discussion.'}</p>}
-    {soloHostCanCallVote && <div className="discussion-dock-footer"><button type="button" className="button button-subtle call-vote-button" disabled={blocked} onClick={() => send({ type: 'advance' })}>Call the vote</button></div>}
+    {(hostCanStartNight || soloHostCanCallVote) && <div className="discussion-dock-footer"><button type="button" className="button button-subtle call-vote-button" disabled={blocked} onClick={() => send({ type: 'advance' })}>{hostCanStartNight ? 'Begin Night 1' : 'Call the vote'}</button></div>}
   </section>
 
   let title: string, detail: string, icon: ReactNode, control: ReactNode = null
@@ -428,7 +443,7 @@ function AudioSettings({ open, onClose, audio, localRoom, waitingForMatch, onMic
         <Headphones size={23} aria-hidden="true" />
         <div>
           <strong>{label}</strong>
-          <p>{audio.connecting ? 'Connecting…' : audio.connected ? 'Connected' : waitingForMatch ? 'Available after the cards are dealt.' : audio.available ? 'Ready to connect.' : 'This table is text only.'}</p>
+          <p>{audio.connecting ? 'Connecting…' : audio.connected ? 'Connected' : waitingForMatch ? 'Joins automatically once the cards are dealt.' : audio.available ? 'Ready to connect.' : 'This table is text only.'}</p>
           {localRoom && (audio.available || waitingForMatch) && <p>Listen to computer players and reply in text.</p>}
         </div>
       </div>
@@ -496,7 +511,7 @@ export function RoomExperience(props: RoomExperienceProps) {
     {error && !privateOpen && !leaveOpen && <div className="room-alert is-error" role="alert"><Info size={16} /><span>{error}</span></div>}
     {audio.error && !settingsOpen && <div className="room-alert audio-alert" role="status"><Headphones size={16} /><span>{audio.error}</span><button type="button" onClick={() => setSettingsOpen(true)}>Audio settings <ArrowRight size={13} /></button></div>}
     {lobby ? <RoomLobby snapshot={snapshot} pending={pending} connected={connected} onCommand={onCommand} localRoom={localRoom} /> : <>
-      <div className="sr-only" role="status" aria-live="polite">Round {Math.max(1, room.round)}. {PHASE_LABEL[room.phase]}.</div>
+      <div className="sr-only" role="status" aria-live="polite">{room.round === 0 ? 'Opening' : `Round ${room.round}`}. {room.phase === 'discussion' && room.round === 0 ? 'Opening talk' : PHASE_LABEL[room.phase]}.</div>
       {(room.budget.mode === 'text' || (room.voice.enabled && !room.voice.available)) && <div className="room-alert" role="status"><MessageCircle size={16} /><span>This table is continuing in text mode.</span></div>}
       <RoundRibbon room={room} clock={clock} />
       <main className="match-layout" id="room-main" tabIndex={-1}><div className="match-table-column">{room.phase === 'game-over' && <MatchResults snapshot={snapshot} onCommand={onCommand} pending={pending || !connected} />}

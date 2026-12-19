@@ -208,22 +208,6 @@ function countLivingHumans(room: StoredRoom): number {
   return room.members.filter((member) => !member.leftAt).length
 }
 
-function humanNeedsNightInput(room: StoredRoom): boolean {
-  const game = room.game
-  if (!game || game.phase !== 'night') return false
-  return game.players.some((player) => {
-    const member = room.members.find((item) => item.id === player.id)
-    return (
-      player.isHuman &&
-      player.alive &&
-      player.role !== 'villager' &&
-      !member?.proxy &&
-      !member?.leftAt &&
-      !(player.id in game.nightActions)
-    )
-  })
-}
-
 function capSoloPhaseDeadline(room: StoredRoom, now: number): void {
   const game = room.game
   if (!game) return
@@ -250,14 +234,8 @@ function runSingleRoomTick(rawCode: string, guestToken: string, now = Date.now()
     const soloMode = countLivingHumans(room) <= 1
     const phaseElapsed = now - game.phaseStartedAt
     const shouldTimeoutAdvance = game.deadline !== null && now >= game.deadline
-    const allNightDone =
-      game.phase === 'night' &&
-      game.players
-        .filter((player) => player.alive && player.role !== 'villager')
-        .every((player) => player.id in game.nightActions)
-    const shouldEarlyAdvance =
-      (canAdvanceEarly(game) && phaseElapsed >= (soloMode ? 900 : 3000)) ||
-      (soloMode && allNightDone && !humanNeedsNightInput(room) && phaseElapsed >= 1600)
+    const minElapsed = game.phase === 'night' ? 1500 : soloMode ? 900 : 3000
+    const shouldEarlyAdvance = canAdvanceEarly(game) && phaseElapsed >= minElapsed
 
     if (shouldTimeoutAdvance || shouldEarlyAdvance) {
       advanceMatch(game, now)
@@ -543,7 +521,12 @@ export function applyLocalRoomCommand(rawCode: string, command: RoomCommand, now
       }
     } else if (command.type === 'advance') {
       if (!game || member.id !== room.hostId || game.phase !== 'discussion') {
-        throw new GameRuleError('WRONG_PHASE', 'Only the host can call the vote during discussion.')
+        throw new GameRuleError(
+          'WRONG_PHASE',
+          game?.round === 0
+            ? 'Only the host can start Night 1 during opening discussion.'
+            : 'Only the host can call the vote during discussion.',
+        )
       }
       advanceMatch(game, now)
       room.floor = { status: 'idle' }
